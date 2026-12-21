@@ -94,9 +94,6 @@ func (l *failLimiter) reserve(ip string) bool {
 }
 
 func (l *failLimiter) release(ip string) {
-	if !l.enabled() {
-		return
-	}
 	ip = limitKey(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()

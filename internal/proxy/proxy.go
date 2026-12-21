@@ -129,7 +129,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case v.status != 0:
 	case info.route == nil:
-		if !info.api && isShareEntry(r.URL) && !p.reserve(info) {
+		if isShareEntry(r.URL) && !p.reserve(info) {
 			v = tooManyPending
 		}
 	case info.route.noShareCheck:
@@ -151,7 +151,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.log.Warn(driftMsg+": would block", attrs...)
 		case p.cfg.LogOnly:
 			p.log.Warn("would block", attrs...)
-		case v == tooManyPending:
+		case v.status == http.StatusTooManyRequests:
 			p.log.Debug("rate limited", attrs...)
 			writeError(w, v.status)
 			return

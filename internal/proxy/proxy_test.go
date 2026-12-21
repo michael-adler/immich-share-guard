@@ -858,3 +858,31 @@ func TestConcurrentRequestsNotLimited(t *testing.T) {
 		}
 	}
 }
+
+// A request gives its place back once the share check passes, not when the
+// download ends. With the check cache off, every download is checked and
+// takes a place, so slow ones would otherwise use up the limit.
+func TestSlowDownloadsNotLimited(t *testing.T) {
+	const limit = 5
+	up := newUpstream(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	up.respond = func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/shared-links/me" {
+			started <- struct{}{}
+			<-release
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	p := newTestProxy(t, up, func(c *Config) { c.FailLimit = limit; c.ShareCheckTTL = 0 })
+	codes := make(chan int, 2*limit)
+	for i := range 2 * limit {
+		go func() { codes <- do(p, get("/api/assets/"+testAsset+"/original?key="+testKey)).Code }()
+		select {
+		case <-started:
+		case code := <-codes:
+			t.Fatalf("download %d: got %d while earlier ones were running", i, code)
+		}
+	}
+}
