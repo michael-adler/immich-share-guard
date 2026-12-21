@@ -758,6 +758,16 @@ func TestUploadCutOff(t *testing.T) {
 	}
 }
 
+func TestUploadNoLimitByDefault(t *testing.T) {
+	up := newUpstream(t)
+	p := newTestProxy(t, up, func(c *Config) { c.AllowUpload = true })
+	r := uploadRequest(t, uploadForm("data"))
+	r.ContentLength = 1 << 50
+	if w := do(p, r); w.Code != 200 {
+		t.Errorf("got %d %s", w.Code, w.Body)
+	}
+}
+
 func TestUploadLogMode(t *testing.T) {
 	up := newUpstream(t)
 	p := newTestProxy(t, up, func(c *Config) { c.AllowUpload = true; c.LogOnly = true })

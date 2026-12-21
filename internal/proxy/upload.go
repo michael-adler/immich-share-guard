@@ -1,6 +1,7 @@
 // Validation and re-encoding of uploads (POST assets). The fields come before
 // the file, as the web UI sends them, so they are checked before anything is
-// forwarded. The file is then streamed through, up to the size limit.
+// forwarded. The file is then streamed through, up to the size limit if one is
+// set.
 
 package proxy
 
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -53,7 +55,7 @@ func (p *Proxy) canonUpload(r *http.Request, info *reqInfo) verdict {
 	if r.Header.Get("Content-Encoding") != "" {
 		return reject(http.StatusUnsupportedMediaType, "encoded request body")
 	}
-	if r.ContentLength > p.cfg.MaxUpload+maxUploadFields {
+	if p.cfg.MaxUpload > 0 && r.ContentLength-maxUploadFields > p.cfg.MaxUpload {
 		return reject(http.StatusRequestEntityTooLarge, errUploadTooLarge.Error())
 	}
 	if r.Body == nil {
@@ -117,7 +119,10 @@ func (p *Proxy) uploadBody(mr *multipart.Reader, info *reqInfo) (io.Reader, stri
 			if err := mw.Close(); err != nil {
 				return nil, "", err
 			}
-			file := &uploadReader{mr: mr, file: part, left: p.cfg.MaxUpload, info: info}
+			file := &uploadReader{mr: mr, file: part, left: math.MaxInt64, info: info}
+			if p.cfg.MaxUpload > 0 {
+				file.left = p.cfg.MaxUpload
+			}
 			return io.MultiReader(bytes.NewReader(buf.Bytes()[:n]), file, bytes.NewReader(buf.Bytes()[n:])),
 				mw.FormDataContentType(), nil
 		}

@@ -91,7 +91,7 @@ func settings(opts *options) []setting {
 		durationSetting("SHARE_CHECK_TTL", "how long a successful share check is cached (0 checks every request)", &cfg.ShareCheckTTL),
 		int64Setting("MAX_BODY", "maximum validated request body size in bytes", &cfg.MaxBody),
 		int64Setting("MAX_SCRUB_BODY", "maximum size in bytes of a JSON response that is rewritten", &cfg.MaxScrubBody),
-		int64Setting("MAX_UPLOAD", "maximum size in bytes of an uploaded file", &cfg.MaxUpload),
+		int64Setting("MAX_UPLOAD", "maximum size in bytes of an uploaded file (0: no limit)", &cfg.MaxUpload),
 		durationSetting("SPEC_INTERVAL", "how often to fetch the upstream spec again to detect an Immich upgrade (0 checks only at startup)", &cfg.SpecInterval),
 	}
 }

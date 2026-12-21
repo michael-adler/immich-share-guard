@@ -53,7 +53,7 @@ The proxy narrows what reaches Immich:
   Immich only parses input the proxy produced.
 - **Uploads checked.** With `SHARE_GUARD_ALLOW_UPLOAD`, only the form fields
   the share page sends are accepted. A sidecar file, visibility or custom
-  metadata is refused. Files over `SHARE_GUARD_MAX_UPLOAD` are cut off. The
+  metadata is refused. Files over `SHARE_GUARD_MAX_UPLOAD`, if set, are cut off. The
   file's contents aren't inspected, and there is no limit on the total.
 - **Response scrubbing.** In every JSON API response, `originalPath` (the
   server filesystem path) is reduced to its file name, and any other string
@@ -190,7 +190,7 @@ every setting. `-h` prints them with their defaults.
 | `SHARE_GUARD_SHARE_CHECK_TTL` | `1m` | How long a successful share check is cached (0 checks every request) |
 | `SHARE_GUARD_MAX_BODY` | 8 MiB | Largest validated request body, in bytes |
 | `SHARE_GUARD_MAX_SCRUB_BODY` | 64 MiB | Largest JSON response that is rewritten, in bytes |
-| `SHARE_GUARD_MAX_UPLOAD` | 1 GiB | Largest uploaded file, in bytes |
+| `SHARE_GUARD_MAX_UPLOAD` | `0` | Largest uploaded file, in bytes (0 for no limit) |
 | `SHARE_GUARD_SPEC_INTERVAL` | `15m` | How often to fetch the Immich spec again to detect an upgrade (0 checks only at startup) |
 
 Command-line flags:
