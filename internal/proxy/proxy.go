@@ -46,6 +46,8 @@ type reqInfo struct {
 	ip    string
 	api   bool
 	route *route // nil for web paths, or for unmatched API paths in log-only mode
+	// reserved is set while the request holds a place in the failure limit.
+	reserved bool
 }
 
 type ctxKey struct{}
@@ -122,9 +124,23 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.log.Info("stripped credentials", "ip", info.ip, "method", r.Method, "url", redactURL(r.URL), "items", stripped)
 	}
 
+	defer p.release(info)
 	v := p.check(r, info)
-	if v.status == 0 && info.route != nil && !info.route.public && !info.route.noShareCheck {
-		v = p.checkShare(r, info)
+	switch {
+	case v.status != 0:
+	case info.route == nil:
+		if isShareEntry(r.URL) && !p.reserve(info) {
+			v = tooManyPending
+		}
+	case info.route.noShareCheck:
+		if !p.reserve(info) {
+			v = tooManyPending
+		}
+	case !info.route.public:
+		if v = p.checkShare(r, info); v.status == 0 {
+			// The share is accessible. Don't hold the place for a long download.
+			p.release(info)
+		}
 	}
 	if v.status == 0 {
 		p.log.Debug("allow", "ip", info.ip, "method", r.Method, "url", redactURL(r.URL))
@@ -135,6 +151,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.log.Warn(driftMsg+": would block", attrs...)
 		case p.cfg.LogOnly:
 			p.log.Warn("would block", attrs...)
+		case v.status == http.StatusTooManyRequests:
+			p.log.Debug("rate limited", attrs...)
+			writeError(w, v.status)
+			return
 		case v.status == http.StatusBadGateway:
 			p.log.Error("share check failed", attrs...)
 			writeError(w, v.status)
@@ -159,6 +179,25 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	r = r.WithContext(context.WithValue(r.Context(), ctxKey{}, info))
 	p.rp.ServeHTTP(w, r)
+}
+
+var tooManyPending = reject(http.StatusTooManyRequests, "too many pending requests")
+
+// reserve takes a place in the failure limit for the request, unless it
+// already has one. It always succeeds in log-only mode.
+func (p *Proxy) reserve(info *reqInfo) bool {
+	if info.reserved || p.cfg.LogOnly {
+		return true
+	}
+	info.reserved = p.limiter.reserve(info.ip)
+	return info.reserved
+}
+
+func (p *Proxy) release(info *reqInfo) {
+	if info.reserved {
+		info.reserved = false
+		p.limiter.release(info.ip)
+	}
 }
 
 // check validates a sanitized request. It may replace the request's query
@@ -291,10 +330,13 @@ func (p *Proxy) checkShare(r *http.Request, info *reqInfo) verdict {
 	if value == "" {
 		param, value = "slug", q.Get("slug")
 	}
-	err := p.shares.check(param, value, r.Header.Get("Cookie"), info.ip)
+	err := p.shares.check(param, value, r.Header.Get("Cookie"), info.ip,
+		func() bool { return p.reserve(info) })
 	switch {
 	case err == nil:
 		return allow
+	case errors.Is(err, errTooManyPending):
+		return tooManyPending
 	case errors.Is(err, errShareDenied):
 		return reject(http.StatusUnauthorized, "share denied by Immich (password required, expired, or invalid)")
 	default:

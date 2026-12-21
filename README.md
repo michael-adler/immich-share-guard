@@ -72,7 +72,10 @@ The proxy narrows what reaches Immich:
   400/401/403 on API routes, and Immich's 404 for an invalid key or slug on a
   share page (`/share/<key>`, `/s/<slug>`). This slows guessing of keys,
   slugs, IDs, and share passwords. Web paths the proxy rejects don't count,
-  since browsers routinely probe for files that don't exist.
+  since browsers routinely probe for files that don't exist. Requests that
+  test a key, slug, or share password also count while Immich is answering, so
+  a burst of concurrent guesses can't exceed the limit. A client close to the
+  limit may therefore briefly get a 429 for a valid request.
 
 Allowed API routes (Immich 4.0.0):
 
