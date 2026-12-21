@@ -139,12 +139,15 @@ func parseSpec(raw []byte) (*specDoc, map[string]*specOp, error) {
 }
 
 // bodyFields returns the top-level JSON properties of an operation's request
-// body, or nil if it documents no JSON body.
+// body, or nil if it documents no JSON or multipart body.
 func (doc *specDoc) bodyFields(op *specOp) map[string]bool {
 	if op.RequestBody == nil {
 		return nil
 	}
 	c, ok := op.RequestBody.Content["application/json"]
+	if !ok {
+		c, ok = op.RequestBody.Content["multipart/form-data"]
+	}
 	if !ok {
 		return nil
 	}
@@ -255,7 +258,7 @@ func analyzeSpec(raw []byte, routes []*route) (*specInfo, []driftIssue, error) {
 		if rt.bodySpec != nil {
 			fields := doc.bodyFields(op)
 			if fields == nil {
-				add(id, "body no longer documented", "the spec has no JSON request body")
+				add(id, "body no longer documented", "the spec has no JSON or multipart request body")
 				continue
 			}
 			for _, name := range sortedKeys(fields) {

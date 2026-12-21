@@ -20,6 +20,7 @@ type Config struct {
 	ShareCheckTTL  time.Duration // cache lifetime of share password checks
 	MaxBody        int64         // validated request bodies
 	MaxScrubBody   int64         // rewritten JSON responses
+	MaxUpload      int64         // uploaded files
 	SpecInterval   time.Duration // how often to recheck the upstream spec (0: only at startup)
 }
 
@@ -35,6 +36,7 @@ func DefaultConfig() Config {
 		ShareCheckTTL: time.Minute,
 		MaxBody:       8 << 20,
 		MaxScrubBody:  64 << 20,
+		MaxUpload:     1 << 30,
 		SpecInterval:  15 * time.Minute,
 	}
 }

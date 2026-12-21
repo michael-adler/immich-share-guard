@@ -174,7 +174,7 @@ func buildShape(raw []byte, routes []*route) (*apiShape, error) {
 }
 
 // compareShape reports differences between a route's shape in the upstream
-// spec and the reviewed one. Parameters and JSON body fields that were added
+// spec and the reviewed one. Parameters and body fields that were added
 // or removed are left out where the name checks in analyzeSpec report them.
 func compareShape(rt *route, got map[string]any, add func(route, kind, format string, args ...any)) {
 	id := rt.id()
@@ -185,7 +185,8 @@ func compareShape(rt *route, got map[string]any, add func(route, kind, format st
 	}
 	named := func(key string) bool {
 		return strings.HasPrefix(key, "query ") || strings.HasPrefix(key, "header ") ||
-			rt.bodySpec != nil && strings.HasPrefix(key, "body application/json field ")
+			rt.bodySpec != nil && (strings.HasPrefix(key, "body application/json field ") ||
+				strings.HasPrefix(key, "body multipart/form-data field "))
 	}
 	for _, key := range sortedKeys(union(got, want)) {
 		g, inGot := got[key]

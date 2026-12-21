@@ -9,12 +9,14 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -606,16 +608,170 @@ func TestForwardedHeaders(t *testing.T) {
 	}
 }
 
-func TestUploadFlag(t *testing.T) {
+type formPart struct{ name, filename, value string }
+
+// uploadForm is what the web UI sends for one file.
+func uploadForm(file string) []formPart {
+	return []formPart{
+		{"fileCreatedAt", "", "2024-01-01T00:00:00.000Z"},
+		{"fileModifiedAt", "", "2024-01-01T00:00:00.000Z"},
+		{"isFavorite", "", "false"},
+		{"assetData", "Fée \"1\".jpg", file},
+	}
+}
+
+func uploadRequest(t *testing.T, parts []formPart) *http.Request {
+	t.Helper()
+	var b bytes.Buffer
+	mw := multipart.NewWriter(&b)
+	for _, f := range parts {
+		var w io.Writer
+		var err error
+		if f.filename != "" {
+			w, err = mw.CreateFormFile(f.name, f.filename)
+		} else {
+			w, err = mw.CreateFormField(f.name)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.WriteString(w, f.value)
+	}
+	mw.Close()
+	return post("/api/assets?key="+testKey, mw.FormDataContentType(), b.String())
+}
+
+func TestUpload(t *testing.T) {
 	up := newUpstream(t)
 	p := newTestProxy(t, up, func(c *Config) { c.AllowUpload = true })
-	r := post("/api/assets?key="+testKey, "multipart/form-data; boundary=x", "--x--")
-	if w := do(p, r); w.Code != 200 {
-		t.Errorf("upload: got %d %s", w.Code, w.Body)
+	file := strings.Repeat("data\r\n--", 50_000)
+	if w := do(p, uploadRequest(t, uploadForm(file))); w.Code != 200 {
+		t.Fatalf("upload: got %d %s", w.Code, w.Body)
 	}
-	r = post("/api/assets?key="+testKey, "application/json", "{}")
-	if w := do(p, r); w.Code != http.StatusUnsupportedMediaType {
+	s := up.last(t)
+	r := post("/", s.header.Get("Content-Type"), s.body)
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.MultipartForm.Value) != 3 || r.FormValue("isFavorite") != "false" {
+		t.Errorf("fields = %v", r.MultipartForm.Value)
+	}
+	f, h, err := r.FormFile("assetData")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := io.ReadAll(f); string(got) != file || h.Filename != "Fée \"1\".jpg" {
+		t.Errorf("file %q changed: %d bytes, want %d", h.Filename, len(got), len(file))
+	}
+
+	if w := do(p, post("/api/assets?key="+testKey, "application/json", "{}")); w.Code != http.StatusUnsupportedMediaType {
 		t.Errorf("non-multipart upload: got %d", w.Code)
+	}
+}
+
+func TestUploadRejected(t *testing.T) {
+	up := newUpstream(t)
+	p := newTestProxy(t, up, func(c *Config) { c.AllowUpload = true; c.FailLimit = 0 })
+	with := func(extra ...formPart) []formPart { return append(extra, uploadForm("data")...) }
+	cases := []struct {
+		name  string
+		parts []formPart
+	}{
+		{"sidecar", with(formPart{"sidecarData", "a.xmp", "<x/>"})},
+		{"visibility", with(formPart{"visibility", "", "hidden"})},
+		{"filename", with(formPart{"filename", "", "b.jpg"})},
+		{"live photo", with(formPart{"livePhotoVideoId", "", testAsset})},
+		{"metadata", with(formPart{"metadata", "", "[]"})},
+		{"unknown field", with(formPart{"foo", "", "1"})},
+		{"repeated field", with(formPart{"isFavorite", "", "false"})},
+		{"no file", uploadForm("")[:3]},
+		{"no dates", uploadForm("data")[2:]},
+		{"no file name", append(uploadForm("")[:3], formPart{"assetData", "", "data"})},
+		{"bad date", append([]formPart{{"fileCreatedAt", "", "yesterday"}}, uploadForm("data")[1:]...)},
+		{"favorite", append([]formPart{{"isFavorite", "", "true"}}, uploadForm("data")...)},
+		{"huge field", with(formPart{"fileCreatedAt", "", strings.Repeat("1", 1<<20)})},
+	}
+	for _, c := range cases {
+		if w := do(p, uploadRequest(t, c.parts)); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: got %d", c.name, w.Code)
+		}
+	}
+	if n := up.countPath("/api/assets"); n != 0 {
+		t.Errorf("%d rejected uploads reached upstream", n)
+	}
+}
+
+// Problems found only while the file is being forwarded abort the upstream
+// request, so Immich never sees a complete upload.
+func TestUploadCutOff(t *testing.T) {
+	const limit = 1 << 20
+	truncated := func(t *testing.T) *http.Request {
+		r := uploadRequest(t, uploadForm(strings.Repeat("a", 1000)))
+		b, _ := io.ReadAll(r.Body)
+		return post("/api/assets?key="+testKey, r.Header.Get("Content-Type"), string(b[:len(b)-200]))
+	}
+	cases := []struct {
+		name string
+		req  func(t *testing.T) *http.Request
+		want int
+	}{
+		{"at the limit", func(t *testing.T) *http.Request { return uploadRequest(t, uploadForm(strings.Repeat("a", limit))) }, 200},
+		{"too large", func(t *testing.T) *http.Request {
+			return uploadRequest(t, uploadForm(strings.Repeat("a", limit+1)))
+		}, 413},
+		{"too large, declared", func(t *testing.T) *http.Request {
+			return uploadRequest(t, uploadForm(strings.Repeat("a", 2*limit)))
+		}, 413},
+		{"too large, chunked", func(t *testing.T) *http.Request {
+			r := uploadRequest(t, uploadForm(strings.Repeat("a", 2*limit)))
+			r.ContentLength = -1
+			return r
+		}, 413},
+		{"sidecar after the file", func(t *testing.T) *http.Request {
+			return uploadRequest(t, append(uploadForm("data"), formPart{"sidecarData", "a.xmp", "<x/>"}))
+		}, 400},
+		{"truncated", truncated, 400},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var complete atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, err := io.Copy(io.Discard, r.Body)
+				if r.URL.Path == "/api/assets" && err == nil {
+					complete.Store(true)
+				}
+			}))
+			defer srv.Close()
+			p := newTestProxy(t, &upstream{Server: srv}, func(c *Config) { c.AllowUpload = true; c.MaxUpload = limit; c.FailLimit = 1 })
+			if w := do(p, c.req(t)); w.Code != c.want {
+				t.Errorf("got %d, want %d", w.Code, c.want)
+			}
+			if got := complete.Load(); got != (c.want == 200) {
+				t.Errorf("complete upload reached upstream: %v", got)
+			}
+			if c.want == 413 {
+				if w := do(p, get("/api/shared-links/me?key="+testKey)); w.Code != 200 {
+					t.Errorf("locked out after a large file: got %d", w.Code)
+				}
+			}
+		})
+	}
+}
+
+func TestUploadLogMode(t *testing.T) {
+	up := newUpstream(t)
+	p := newTestProxy(t, up, func(c *Config) { c.AllowUpload = true; c.LogOnly = true })
+	for _, parts := range [][]formPart{
+		uploadForm(strings.Repeat("a", 200_000)),
+		append([]formPart{{"visibility", "", "hidden"}}, uploadForm(strings.Repeat("a", 200_000))...),
+	} {
+		r := uploadRequest(t, parts)
+		b, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(b))
+		do(p, r)
+		if up.last(t).body != string(b) {
+			t.Error("body changed in log-only mode")
+		}
 	}
 }
 

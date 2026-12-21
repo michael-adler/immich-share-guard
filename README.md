@@ -51,6 +51,10 @@ The proxy narrows what reaches Immich:
   JSON and form bodies (`download/info`, `download/archive`,
   `shared-links/login`) are parsed with exact field names, and re-encoded, so
   Immich only parses input the proxy produced.
+- **Uploads checked.** With `SHARE_GUARD_ALLOW_UPLOAD`, only the form fields
+  the share page sends are accepted. A sidecar file, visibility or custom
+  metadata is refused. Files over `SHARE_GUARD_MAX_UPLOAD` are cut off. The
+  file's contents aren't inspected, and there is no limit on the total.
 - **Response scrubbing.** In every JSON API response, `originalPath` (the
   server filesystem path) is reduced to its file name, and any other string
   field ending in `Path` is blanked. The web UI only uses `originalPath` for
@@ -180,12 +184,13 @@ every setting. `-h` prints them with their defaults.
 | `SHARE_GUARD_LISTEN` | `127.0.0.1:2284` | Listen address |
 | `SHARE_GUARD_MODE` | `enforce` | `log` forwards disallowed requests and logs them as `would block` |
 | `SHARE_GUARD_ALLOW_SLUGS` | `false` | Allow custom-URL shares (`/s/<slug>`). Slugs are guessable. |
-| `SHARE_GUARD_ALLOW_UPLOAD` | `false` | Allow uploads to shares that permit them. Upload bodies are streamed unvalidated. |
+| `SHARE_GUARD_ALLOW_UPLOAD` | `false` | Allow uploads to shares that permit them |
 | `SHARE_GUARD_TRUSTED_PROXIES` | `127.0.0.1/32,::1/128` | Sources whose `X-Forwarded-*` headers are trusted |
 | `SHARE_GUARD_FAIL_LIMIT` / `_FAIL_WINDOW` | `30` / `10m` | API failures per IP per window before blocking (0 disables) |
 | `SHARE_GUARD_SHARE_CHECK_TTL` | `1m` | How long a successful share check is cached (0 checks every request) |
 | `SHARE_GUARD_MAX_BODY` | 8 MiB | Largest validated request body, in bytes |
 | `SHARE_GUARD_MAX_SCRUB_BODY` | 64 MiB | Largest JSON response that is rewritten, in bytes |
+| `SHARE_GUARD_MAX_UPLOAD` | 1 GiB | Largest uploaded file, in bytes |
 | `SHARE_GUARD_SPEC_INTERVAL` | `15m` | How often to fetch the Immich spec again to detect an upgrade (0 checks only at startup) |
 
 Command-line flags:

@@ -48,6 +48,8 @@ type reqInfo struct {
 	route *route // nil for web paths, or for unmatched API paths in log-only mode
 	// reserved is set while the request holds a place in the failure limit.
 	reserved bool
+	// uploadErr is why the proxy cut off an upload it was forwarding.
+	uploadErr atomic.Pointer[error]
 }
 
 type ctxKey struct{}
@@ -168,8 +170,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// Only API rejections count: that's where keys, IDs, and
 			// passwords can be guessed. Browsers routinely probe web paths
 			// that don't exist, such as /apple-touch-icon.png. (Immich's own
-			// 404s for share pages are counted in modifyResponse.)
-			if info.api {
+			// 404s for share pages are counted in modifyResponse.) Bodies that
+			// are too large don't count either, so a visitor uploading a few
+			// large videos isn't locked out.
+			if info.api && v.status != http.StatusRequestEntityTooLarge {
 				p.limiter.fail(info.ip)
 			}
 			writeError(w, v.status)
@@ -304,12 +308,9 @@ func (p *Proxy) checkAPI(r *http.Request, info *reqInfo) verdict {
 		if hasBody(r) {
 			return reject(http.StatusBadRequest, "unexpected body")
 		}
-	case bodyStream:
-		if mediaType(r.Header.Get("Content-Type")) != rt.mediaReq {
-			return reject(http.StatusUnsupportedMediaType, "content type must be "+rt.mediaReq)
-		}
-		if r.Header.Get("Content-Encoding") != "" {
-			return reject(http.StatusUnsupportedMediaType, "encoded request body")
+	case bodyUpload:
+		if v := p.canonUpload(r, info); v.status != 0 {
+			return v
 		}
 	case bodyCanon:
 		if v := p.canonBody(r, rt); v.status != 0 {
@@ -575,6 +576,17 @@ func (p *Proxy) errorHandler(w http.ResponseWriter, r *http.Request, err error) 
 		// seeked in a video. Nothing to report and nobody to answer.
 		p.log.Debug("client canceled", "method", r.Method, "url", redactURL(r.URL))
 		return
+	}
+	if info, _ := r.Context().Value(ctxKey{}).(*reqInfo); info != nil {
+		if cause := info.uploadErr.Load(); cause != nil {
+			status := http.StatusBadRequest
+			if errors.Is(*cause, errUploadTooLarge) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			p.log.Info("upload cut off", "status", status, "reason", *cause, "ip", info.ip, "url", redactURL(r.URL))
+			writeError(w, status)
+			return
+		}
 	}
 	p.log.Error("upstream error", "method", r.Method, "url", redactURL(r.URL), "err", err)
 	writeError(w, http.StatusBadGateway)
