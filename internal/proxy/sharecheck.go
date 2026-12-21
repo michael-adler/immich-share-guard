@@ -27,7 +27,10 @@ import (
 	"time"
 )
 
-var errShareDenied = errors.New("share access denied")
+var (
+	errShareDenied    = errors.New("share access denied")
+	errTooManyPending = errors.New("too many pending share checks")
+)
 
 type shareChecker struct {
 	upstream *url.URL
@@ -72,17 +75,19 @@ func newShareChecker(upstream *url.URL, transport http.RoundTripper, ttl time.Du
 
 // check reports nil if the share identified by param ("key" or "slug") and
 // value is accessible with the given share cookie, errShareDenied if Immich
-// refuses it, or another error if Immich couldn't be asked.
-func (c *shareChecker) check(param, value, cookie, clientIP string) error {
-	err := c.lookup(param, value, "", clientIP)
+// refuses it, or another error if Immich couldn't be asked. reserve is called
+// before Immich is asked, and the check fails with errTooManyPending if it
+// reports false. Cached and merged checks don't call it.
+func (c *shareChecker) check(param, value, cookie, clientIP string, reserve func() bool) error {
+	err := c.lookup(param, value, "", clientIP, reserve)
 	if cookie == "" || !errors.Is(err, errShareDenied) {
 		return err
 	}
-	return c.lookup(param, value, cookie, clientIP)
+	return c.lookup(param, value, cookie, clientIP, reserve)
 }
 
 // lookup checks one key and cookie combination, through the cache.
-func (c *shareChecker) lookup(param, value, cookie, clientIP string) error {
+func (c *shareChecker) lookup(param, value, cookie, clientIP string, reserve func() bool) error {
 	id := sha256.Sum256([]byte(param + "\x00" + value + "\x00" + cookie))
 
 	c.mu.Lock()
@@ -97,6 +102,10 @@ func (c *shareChecker) lookup(param, value, cookie, clientIP string) error {
 		c.mu.Unlock()
 		<-call.done
 		return result(call)
+	}
+	if !reserve() {
+		c.mu.Unlock()
+		return errTooManyPending
 	}
 	call := &checkCall{done: make(chan struct{})}
 	c.inflight[id] = call

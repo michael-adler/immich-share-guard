@@ -761,3 +761,100 @@ func TestRateLimitIPv6Prefix(t *testing.T) {
 		t.Errorf("other /64: got %d, want 200", w.Code)
 	}
 }
+
+// A burst sent before Immich has answered any of it must not get more
+// guesses through than the limit.
+func TestRateLimitConcurrentGuesses(t *testing.T) {
+	const limit, burst = 5, 50
+	cases := []struct {
+		name, path string
+		request    func(i int) *http.Request
+	}{
+		{"login", "/api/shared-links/login", func(i int) *http.Request {
+			return post("/api/shared-links/login?key="+testKey, "application/json", `{"password":"guess`+strconv.Itoa(i)+`"}`)
+		}},
+		{"cookie on shared-links/me", "/api/shared-links/me", func(i int) *http.Request {
+			r := get("/api/shared-links/me?key=" + testKey)
+			r.Header.Set("Cookie", sharedLinkCookie+"=guess"+strconv.Itoa(i))
+			return r
+		}},
+		{"cookie on content", "/api/shared-links/me", func(i int) *http.Request {
+			r := get("/api/assets/" + testAsset + "?key=" + testKey)
+			r.Header.Set("Cookie", sharedLinkCookie+"=guess"+strconv.Itoa(i))
+			return r
+		}},
+		{"slug page", "/s/", func(i int) *http.Request {
+			return get("/s/guess" + strconv.Itoa(i))
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			up := newUpstream(t)
+			var mu sync.Mutex
+			guesses := 0
+			release := make(chan struct{})
+			up.respond = func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, c.path) && (r.Method == http.MethodPost || r.Header.Get("Cookie") != "" || c.path == "/s/") {
+					mu.Lock()
+					guesses++
+					mu.Unlock()
+					<-release
+				}
+				if c.path == "/s/" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+			p := newTestProxy(t, up, func(cfg *Config) { cfg.FailLimit = limit; cfg.AllowSlugs = true })
+			var wg sync.WaitGroup
+			for i := range burst {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					do(p, c.request(i))
+				}()
+			}
+			time.Sleep(200 * time.Millisecond)
+			close(release)
+			wg.Wait()
+			if guesses > limit {
+				t.Errorf("%d guesses reached upstream, limit is %d", guesses, limit)
+			}
+			if w := do(p, c.request(burst)); w.Code != http.StatusTooManyRequests {
+				t.Errorf("after the burst: got %d, want 429", w.Code)
+			}
+		})
+	}
+}
+
+// Successful requests give their place back, and content requests only need
+// one while the share check is running.
+func TestConcurrentRequestsNotLimited(t *testing.T) {
+	up := newUpstream(t)
+	p := newTestProxy(t, up, func(c *Config) { c.FailLimit = 5 })
+	for range 20 {
+		if w := do(p, get("/api/shared-links/me?key="+testKey)); w.Code != http.StatusOK {
+			t.Fatalf("shared-links/me: got %d", w.Code)
+		}
+	}
+	release := make(chan struct{})
+	up.respond = func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/shared-links/me" {
+			<-release
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	const n = 50
+	codes := make(chan int, n)
+	for range n {
+		go func() { codes <- do(p, get("/api/assets/"+testAsset+"/thumbnail?key="+testKey)).Code }()
+	}
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+	for range n {
+		if code := <-codes; code != http.StatusOK {
+			t.Errorf("thumbnail: got %d", code)
+		}
+	}
+}

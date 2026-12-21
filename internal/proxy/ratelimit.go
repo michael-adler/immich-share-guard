@@ -6,6 +6,10 @@
 //
 // IPv6 clients are counted per /64, the smallest block an ISP normally
 // assigns, so rotating addresses within it doesn't reset the count.
+//
+// A failure is only known once Immich has answered, so requests that test a
+// guess reserve a place in the limit first. Otherwise a burst of concurrent
+// guesses would all be forwarded before the first failure is counted.
 
 package proxy
 
@@ -23,6 +27,7 @@ type failLimiter struct {
 
 	mu        sync.Mutex
 	entries   map[string]*failEntry
+	pending   map[string]int // reserved, outcome not known yet
 	lastSweep time.Time
 }
 
@@ -32,7 +37,8 @@ type failEntry struct {
 }
 
 func newFailLimiter(limit int, window time.Duration) *failLimiter {
-	return &failLimiter{limit: limit, window: window, now: time.Now, entries: map[string]*failEntry{}}
+	return &failLimiter{limit: limit, window: window, now: time.Now,
+		entries: map[string]*failEntry{}, pending: map[string]int{}}
 }
 
 func (l *failLimiter) enabled() bool { return l.limit > 0 && l.window > 0 }
@@ -54,15 +60,49 @@ func (l *failLimiter) blocked(ip string) bool {
 	ip = limitKey(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.failures(ip) >= l.limit
+}
+
+// failures must be called with l.mu held and a limitKey.
+func (l *failLimiter) failures(ip string) int {
 	e := l.entries[ip]
 	if e == nil {
-		return false
+		return 0
 	}
 	if l.now().Sub(e.start) >= l.window {
 		delete(l.entries, ip)
+		return 0
+	}
+	return e.count
+}
+
+// reserve takes a place for a request that may fail. It reports false if
+// the IP would exceed the limit should every pending request fail. The
+// caller must release the place after any failure has been counted.
+func (l *failLimiter) reserve(ip string) bool {
+	if !l.enabled() {
+		return true
+	}
+	ip = limitKey(ip)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.failures(ip)+l.pending[ip] >= l.limit {
 		return false
 	}
-	return e.count >= l.limit
+	l.pending[ip]++
+	return true
+}
+
+func (l *failLimiter) release(ip string) {
+	if !l.enabled() {
+		return
+	}
+	ip = limitKey(ip)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.pending[ip]--; l.pending[ip] <= 0 {
+		delete(l.pending, ip)
+	}
 }
 
 func (l *failLimiter) fail(ip string) {
