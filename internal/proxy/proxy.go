@@ -676,6 +676,10 @@ func (p *Proxy) errorHandler(w http.ResponseWriter, r *http.Request, err error) 
 		} else {
 			p.log.Info("request body cut off", attrs...)
 		}
+		// The rest of the body may still arrive, and must not be read as another
+		// request. Servers built with Go 1.25 or earlier don't ensure that by
+		// themselves, because checkBody replaced the request's body.
+		w.Header().Set("Connection", "close")
 		writeError(w, status)
 		return
 	}

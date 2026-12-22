@@ -73,6 +73,10 @@ func TestStalledBodies(t *testing.T) {
 		{"login", "/api/shared-links/login", typeJSON, `{"password":`, 1000, false, timeouts{short, short}, 408},
 		{"upload fields", "/api/assets", multi, "--" + testBoundary, 1000, false, timeouts{short, short}, 408},
 		{"upload file", "/api/assets", multi, uploadStart(), 100_000, false, timeouts{short, short}, 408},
+		// Rejected while being forwarded, with more left than the server would
+		// read to reuse the connection.
+		{"upload bad field", "/api/assets", multi, uploadStart() + "\r\n--" + testBoundary +
+			"\r\nContent-Disposition: form-data; name=\"bogus\"\r\n\r\nx", 1_000_000, false, timeouts{short, short}, 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
