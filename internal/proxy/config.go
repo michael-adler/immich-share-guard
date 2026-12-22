@@ -10,13 +10,12 @@ import (
 
 // Config is passed to New. Start from DefaultConfig.
 type Config struct {
-	Upstream       *url.URL     // internal Immich URL, with no path
-	LogOnly        bool         // log disallowed requests instead of blocking them
-	AllowSlugs     bool         // allow custom-URL shares (/s/<slug>)
-	AllowUpload    bool         // allow uploads to shares that permit them
-	TrustedProxies []*net.IPNet // peers whose X-Forwarded-* headers are trusted
-	FailLimit      int          // failed API requests per IP per window (0 disables)
-	FailWindow     time.Duration
+	Upstream       *url.URL      // internal Immich URL, with no path
+	LogOnly        bool          // log disallowed requests instead of blocking them
+	AllowSlugs     bool          // allow custom-URL shares (/s/<slug>)
+	AllowUpload    bool          // allow uploads to shares that permit them
+	TrustedProxies []*net.IPNet  // peers whose X-Forwarded-* headers are trusted
+	FailLimit      int           // requests per IP refused by Immich before it is blocked (0 disables)
 	ShareCheckTTL  time.Duration // cache lifetime of share password checks
 	MaxBody        int64         // validated request bodies
 	MaxScrubBody   int64         // rewritten JSON responses
@@ -32,7 +31,6 @@ func DefaultConfig() Config {
 			{IP: net.IPv6loopback, Mask: net.CIDRMask(128, 128)},
 		},
 		FailLimit:     30,
-		FailWindow:    10 * time.Minute,
 		ShareCheckTTL: time.Minute,
 		MaxBody:       8 << 20,
 		MaxScrubBody:  64 << 20,

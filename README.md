@@ -73,15 +73,33 @@ The proxy narrows what reaches Immich:
   `ico`, `svg`, `json`, `css`, `txt`, `webmanifest`), which covers Immich's
   static files and files browsers request on their own. Names Immich doesn't
   have get its generic app page.
-- **Rate limiting.** Each client IP (IPv6: each /64) is blocked for the rest
-  of a window after too many failures: API rejections by the proxy, upstream
-  400/401/403 on API routes, and Immich's 404 for an invalid key or slug on a
-  share page (`/share/<key>`, `/s/<slug>`). This slows guessing of keys,
-  slugs, IDs, and share passwords. Web paths the proxy rejects don't count,
-  since browsers routinely probe for files that don't exist. Requests that
-  test a key, slug, or share password also count while Immich is answering, so
-  a burst of concurrent guesses can't exceed the limit. A client close to the
-  limit may therefore briefly get a 429 for a valid request.
+- **Rate limiting.** A client IP (IPv6: a /64) is blocked after
+  `SHARE_GUARD_FAIL_LIMIT` failures (default 30): share checks Immich denies,
+  upstream 400/401/403 on API routes, and Immich's 404 for an invalid key or
+  slug on a share page (`/share/<key>`, `/s/<slug>`). The first block lasts 10
+  minutes, and each further one twice as long, up to 160 minutes. Each 160
+  minutes without a block undoes one doubling. Failures are forgiven steadily,
+  at the limit per day, so guesses paced to stay under the limit are caught too.
+  This slows guessing of keys, slugs, IDs, and share passwords: with the
+  default, one IP gets at most about 390 guesses on the first day and 270 on
+  each later day.
+
+  Requests the proxy refuses without asking Immich don't count. They test no
+  key, slug, ID, or password, and ordinary visitors can cause many of them, for
+  example after an Immich API change. Requests that test a key, slug, or share
+  password also count while Immich is answering, so a burst of concurrent
+  guesses can't exceed the limit. A client close to the limit may therefore
+  briefly get a 429 for a valid request. Visitors behind one address share its
+  limit. Counts and blocks are kept in memory, so a restart clears them. Blocks
+  are logged at WARN as `client blocked`.
+
+  The share cookie can hold many tokens, one for each password share a visitor
+  has unlocked, and Immich accepts any match. Each token in a denied cookie
+  therefore counts as a failure, though not again each time it is sent. A
+  cookie with more uncounted tokens than the client has failures left isn't
+  forwarded, and the client is blocked. So a visitor with more password shares
+  unlocked at once than the limit is locked out. A share cookie that isn't a
+  plain token list is removed.
 
 Allowed API routes (Immich 4.0.0):
 
@@ -188,7 +206,7 @@ every setting. `-h` prints them with their defaults.
 | `SHARE_GUARD_ALLOW_SLUGS` | `false` | Allow custom-URL shares (`/s/<slug>`). Slugs are guessable. |
 | `SHARE_GUARD_ALLOW_UPLOAD` | `false` | Allow uploads to shares that permit them |
 | `SHARE_GUARD_TRUSTED_PROXIES` | `127.0.0.1/32,::1/128` | Sources whose `X-Forwarded-*` headers are trusted |
-| `SHARE_GUARD_FAIL_LIMIT` / `_FAIL_WINDOW` | `30` / `10m` | API failures per IP per window before blocking (0 disables) |
+| `SHARE_GUARD_FAIL_LIMIT` | `30` | Requests refused by Immich before an IP is blocked, and how many are forgiven per day (0 disables) |
 | `SHARE_GUARD_SHARE_CHECK_TTL` | `1m` | How long a successful share check is cached (0 checks every request) |
 | `SHARE_GUARD_MAX_BODY` | 8 MiB | Largest validated request body, in bytes |
 | `SHARE_GUARD_MAX_SCRUB_BODY` | 64 MiB | Largest JSON response that is rewritten, in bytes |

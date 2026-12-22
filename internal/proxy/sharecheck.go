@@ -11,8 +11,8 @@
 // (the share has a password, or the key is bad) is it checked again with
 // the cookie. So for a share without a password, the cookie never reaches
 // the cache key, and varying it can't force new upstream checks or flood
-// the cache. For a password share, every wrong cookie is a denial, which the
-// rate limiter counts.
+// the cache. For a password share, every wrong cookie is a denial, and the
+// rate limiter counts each token in it.
 
 package proxy
 
@@ -23,6 +23,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
@@ -76,9 +78,9 @@ func newShareChecker(upstream *url.URL, transport http.RoundTripper, ttl time.Du
 // check reports nil if the share identified by param ("key" or "slug") and
 // value is accessible with the given share cookie, errShareDenied if Immich
 // refuses it, or another error if Immich couldn't be asked. reserve is called
-// before Immich is asked, and the check fails with errTooManyPending if it
-// reports false. Cached and merged checks don't call it.
-func (c *shareChecker) check(param, value, cookie, clientIP string, reserve func() bool) error {
+// before Immich is asked, with the cookie to be sent, and the check fails with
+// errTooManyPending if it reports false. Cached and merged checks don't call it.
+func (c *shareChecker) check(param, value, cookie, clientIP string, reserve func(cookie string) bool) error {
 	err := c.lookup(param, value, "", clientIP, reserve)
 	if cookie == "" || !errors.Is(err, errShareDenied) {
 		return err
@@ -87,7 +89,7 @@ func (c *shareChecker) check(param, value, cookie, clientIP string, reserve func
 }
 
 // lookup checks one key and cookie combination, through the cache.
-func (c *shareChecker) lookup(param, value, cookie, clientIP string, reserve func() bool) error {
+func (c *shareChecker) lookup(param, value, cookie, clientIP string, reserve func(cookie string) bool) error {
 	id := sha256.Sum256([]byte(param + "\x00" + value + "\x00" + cookie))
 
 	c.mu.Lock()
@@ -103,7 +105,7 @@ func (c *shareChecker) lookup(param, value, cookie, clientIP string, reserve fun
 		<-call.done
 		return result(call)
 	}
-	if !reserve() {
+	if !reserve(cookie) {
 		c.mu.Unlock()
 		return errTooManyPending
 	}
@@ -186,4 +188,39 @@ func (c *shareChecker) ask(param, value, cookie, clientIP string) (bool, error) 
 		return false, nil
 	}
 	return false, errors.New("share check: upstream status " + resp.Status)
+}
+
+// Base64 tokens separated by commas.
+var reShareTokens = regexp.MustCompile(`^[A-Za-z0-9+/=,]*$`)
+
+// shareTokens returns the tokens in a share cookie's value. Immich keeps one
+// for each password share the visitor has unlocked, and grants access if any
+// of them matches. It reports false for a value Immich wouldn't have set.
+// Those must not be forwarded: Immich's cookie parser also accepts JSON
+// ("j:..."), whose escapes could hide the commas and so the number of tokens.
+func shareTokens(value string) ([]string, bool) {
+	// Immich sets the cookie URL-encoded.
+	decoded, err := url.PathUnescape(value)
+	if err != nil || !reShareTokens.MatchString(decoded) {
+		return nil, false
+	}
+	return strings.FieldsFunc(decoded, func(r rune) bool { return r == ',' }), true
+}
+
+// cookieGuesses returns the distinct tokens in a sanitized Cookie header,
+// which holds only share cookies.
+func cookieGuesses(header string) []guess {
+	var guesses []guess
+	seen := map[guess]bool{}
+	for _, pair := range strings.Split(header, ";") {
+		_, value, _ := strings.Cut(pair, "=")
+		tokens, _ := shareTokens(value)
+		for _, t := range tokens {
+			if g := guess(sha256.Sum256([]byte(t))); !seen[g] {
+				seen[g] = true
+				guesses = append(guesses, g)
+			}
+		}
+	}
+	return guesses
 }

@@ -46,8 +46,11 @@ type reqInfo struct {
 	ip    string
 	api   bool
 	route *route // nil for web paths, or for unmatched API paths in log-only mode
-	// reserved is set while the request holds a place in the failure limit.
-	reserved bool
+	// reserved is the number of places the request holds in the failure limit.
+	reserved int
+	// guesses are the share cookie's tokens, if the request tests them. Each
+	// one counts as a failure if Immich denies the request.
+	guesses []guess
 }
 
 type ctxKey struct{}
@@ -91,7 +94,7 @@ func New(cfg Config, log *slog.Logger) *Proxy {
 		cfg:       cfg,
 		log:       log,
 		routes:    buildRoutes(cfg),
-		limiter:   newFailLimiter(cfg.FailLimit, cfg.FailWindow),
+		limiter:   newFailLimiter(cfg.FailLimit),
 		shares:    newShareChecker(cfg.Upstream, transport, cfg.ShareCheckTTL),
 		transport: transport,
 
@@ -133,6 +136,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			v = tooManyPending
 		}
 	case info.route.noShareCheck:
+		if info.route.testsCookie {
+			info.guesses = cookieGuesses(r.Header.Get("Cookie"))
+		}
 		if !p.reserve(info) {
 			v = tooManyPending
 		}
@@ -165,15 +171,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			} else {
 				p.log.Info("blocked", attrs...)
 			}
-			// Only API rejections count: that's where keys, IDs, and
-			// passwords can be guessed. Browsers routinely probe web paths
-			// that don't exist, such as /apple-touch-icon.png. (Immich's own
-			// 404s for share pages are counted in modifyResponse.) Bodies that
-			// are too large don't count either, so a visitor uploading a few
-			// large videos isn't locked out.
-			if info.api && v.status != http.StatusRequestEntityTooLarge {
-				p.limiter.fail(info.ip)
-			}
 			writeError(w, v.status)
 			return
 		}
@@ -185,20 +182,35 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 var tooManyPending = reject(http.StatusTooManyRequests, "too many pending requests")
 
-// reserve takes a place in the failure limit for the request, unless it
-// already has one. It always succeeds in log-only mode.
+// reserve takes a place in the failure limit for each failure the request may
+// cause, less those it already has. It always succeeds in log-only mode.
 func (p *Proxy) reserve(info *reqInfo) bool {
-	if info.reserved || p.cfg.LogOnly {
+	if p.cfg.LogOnly {
 		return true
 	}
-	info.reserved = p.limiter.reserve(info.ip)
-	return info.reserved
+	places, ok, block := p.limiter.reserve(info.ip, info.guesses, info.reserved)
+	info.reserved = places
+	if block > 0 {
+		p.log.Warn("client blocked: too many share tokens in cookie", "ip", info.ip, "tokens", len(info.guesses), "for", block)
+	}
+	return ok
 }
 
 func (p *Proxy) release(info *reqInfo) {
-	if info.reserved {
-		info.reserved = false
-		p.limiter.release(info.ip)
+	if info.reserved > 0 {
+		p.limiter.release(info.ip, info.reserved)
+		info.reserved = 0
+	}
+}
+
+// fail counts a failed request. Only requests that Immich refused count, here
+// or in a share check. Those the proxy refuses by itself test no key, slug, ID
+// or password, and ordinary visitors can cause many of them: after an Immich
+// API change, or with a leftover Immich login cookie, which makes the share
+// page ask for the user's account.
+func (p *Proxy) fail(info *reqInfo) {
+	if block := p.limiter.fail(info.ip, info.guesses); block > 0 && !p.cfg.LogOnly {
+		p.log.Warn("client blocked: too many failures", "ip", info.ip, "for", block)
 	}
 }
 
@@ -334,14 +346,24 @@ func (p *Proxy) checkShare(r *http.Request, info *reqInfo) verdict {
 	if value == "" {
 		param, value = "slug", q.Get("slug")
 	}
-	err := p.shares.check(param, value, r.Header.Get("Cookie"), info.ip,
-		func() bool { return p.reserve(info) })
+	cookie := r.Header.Get("Cookie")
+	err := p.shares.check(param, value, cookie, info.ip, func(tested string) bool {
+		info.guesses = cookieGuesses(tested)
+		return p.reserve(info)
+	})
+	// A cached or merged denial reveals as much as a new one.
+	info.guesses = cookieGuesses(cookie)
 	switch {
 	case err == nil:
+		// The forwarded request doesn't test the cookie.
+		info.guesses = nil
 		return allow
 	case errors.Is(err, errTooManyPending):
 		return tooManyPending
 	case errors.Is(err, errShareDenied):
+		if !p.cfg.LogOnly { // the request is forwarded, and counted if it fails
+			p.fail(info)
+		}
 		return reject(http.StatusUnauthorized, "share denied by Immich (password required, expired, or invalid)")
 	default:
 		return reject(http.StatusBadGateway, err.Error())
@@ -403,7 +425,8 @@ func sanitizeRequest(r *http.Request) []string {
 		}
 	}
 
-	// Rebuild the Cookie header from raw pairs, keeping only the share cookie.
+	// Rebuild the Cookie header from raw pairs, keeping only the share cookie,
+	// and only if its tokens can be counted (see shareTokens).
 	// Raw pairs are kept verbatim, because the cookie's value is a
 	// comma-separated list that net/http would quote on re-serialization.
 	var keep []string
@@ -413,11 +436,13 @@ func sanitizeRequest(r *http.Request) []string {
 			if pair == "" {
 				continue
 			}
-			name, _, _ := strings.Cut(pair, "=")
-			if name == sharedLinkCookie {
-				keep = append(keep, pair)
-			} else {
+			name, value, _ := strings.Cut(pair, "=")
+			if name != sharedLinkCookie {
 				stripped = append(stripped, "cookie:"+truncate(name, 40))
+			} else if _, ok := shareTokens(value); !ok {
+				stripped = append(stripped, "malformed cookie:"+name)
+			} else {
+				keep = append(keep, pair)
 			}
 		}
 	}
@@ -508,14 +533,14 @@ func (p *Proxy) modifyResponse(resp *http.Response) error {
 		// the share key. Count those 404s, or the web page would be an
 		// unlimited oracle for guessing slugs.
 		if resp.StatusCode == http.StatusNotFound && isShareEntry(resp.Request.URL) {
-			p.limiter.fail(info.ip)
+			p.fail(info)
 		}
 		return nil
 	}
 	switch resp.StatusCode {
 	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
 		// Includes invalid share keys and "no access" to asset or album IDs.
-		p.limiter.fail(info.ip)
+		p.fail(info)
 		p.log.Debug("upstream rejected", "status", resp.StatusCode, "ip", info.ip,
 			"method", resp.Request.Method, "url", redactURL(resp.Request.URL))
 	}

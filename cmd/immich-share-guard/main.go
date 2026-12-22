@@ -83,11 +83,10 @@ func settings(opts *options) []setting {
 			cfg.TrustedProxies, err = parseNets(v)
 			return err
 		}},
-		{"FAIL_LIMIT", strconv.Itoa(cfg.FailLimit), "failed requests per IP per window before blocking (0 disables)", func(v string) (err error) {
+		{"FAIL_LIMIT", strconv.Itoa(cfg.FailLimit), "requests refused by Immich before an IP is blocked, for 10 minutes at first and up to 160 minutes if it continues, and how many are forgiven per day (0 disables)", func(v string) (err error) {
 			cfg.FailLimit, err = strconv.Atoi(v)
 			return err
 		}},
-		durationSetting("FAIL_WINDOW", "window for "+envPrefix+"FAIL_LIMIT", &cfg.FailWindow),
 		durationSetting("SHARE_CHECK_TTL", "how long a successful share check is cached (0 checks every request)", &cfg.ShareCheckTTL),
 		int64Setting("MAX_BODY", "maximum validated request body size in bytes", &cfg.MaxBody),
 		int64Setting("MAX_SCRUB_BODY", "maximum size in bytes of a JSON response that is rewritten", &cfg.MaxScrubBody),

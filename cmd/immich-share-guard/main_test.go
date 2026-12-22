@@ -93,7 +93,7 @@ SHARE_GUARD_FAIL_LIMIT=5
 		{nil, []string{up, "SHARE_GUARD_MODE=off"}, "", "SHARE_GUARD_MODE"},
 		{nil, []string{up, "SHARE_GUARD_TRUSTED_PROXIES=bogus"}, "", "bogus"},
 		{nil, []string{up, "SHARE_GUARD_FAIL_LIMIT=x"}, "", "invalid syntax"},
-		{nil, []string{up, "SHARE_GUARD_FAIL_WINDOW=10"}, "", "SHARE_GUARD_FAIL_WINDOW"},
+		{nil, []string{up, "SHARE_GUARD_SHARE_CHECK_TTL=10"}, "", "SHARE_GUARD_SHARE_CHECK_TTL"},
 		{nil, []string{up, "SHARE_GUARD_ALLOW_SLUG=true"}, "", "unknown environment variable"},
 		{[]string{"extra"}, []string{up}, "", "unexpected arguments"},
 		{[]string{"-upstream", "http://immich"}, nil, "", "not defined"},

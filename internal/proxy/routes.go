@@ -105,6 +105,9 @@ type route struct {
 	// noShareCheck skips the shared-links/me pre-check (see sharecheck.go).
 	// Only for routes where Immich checks the share password itself.
 	noShareCheck bool
+	// testsCookie marks a noShareCheck route on which Immich checks the share
+	// cookie, so that a denial means every token in it was wrong.
+	testsCookie bool
 
 	// Every query parameter Immich documents for the route must be either
 	// allowed (query) or denied with a reason (deny). key and slug are
@@ -199,7 +202,7 @@ func buildRoutes(cfg Config) []*route {
 		// Loaded at startup since Immich 3.4 (the route exists since 3.2).
 		{method: http.MethodGet, pattern: "public/config", public: true},
 
-		{method: http.MethodGet, pattern: "shared-links/me", noShareCheck: true},
+		{method: http.MethodGet, pattern: "shared-links/me", noShareCheck: true, testsCookie: true},
 		{method: http.MethodPost, pattern: "shared-links/login", noShareCheck: true,
 			body: bodyCanon, bodyFn: canonLogin, bodySpec: &loginPolicy},
 

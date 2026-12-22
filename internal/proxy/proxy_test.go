@@ -484,7 +484,7 @@ func TestRateLimit(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = io.WriteString(w, `{"message":"Invalid share key"}`)
 	}
-	p := newTestProxy(t, up, func(c *Config) { c.FailLimit = 3; c.FailWindow = time.Minute })
+	p := newTestProxy(t, up, func(c *Config) { c.FailLimit = 3 })
 	now := time.Now()
 	p.limiter.now = func() time.Time { return now }
 
@@ -502,28 +502,40 @@ func TestRateLimit(t *testing.T) {
 	if w := do(p, other); w.Code != 401 {
 		t.Errorf("other IP: got %d", w.Code)
 	}
-	now = now.Add(time.Minute)
+	now = now.Add(minBlock)
 	if w := do(p, get(guess)); w.Code != 401 {
-		t.Errorf("after window: got %d", w.Code)
+		t.Errorf("after block: got %d", w.Code)
 	}
 }
 
-func TestWebProbesNotRateLimited(t *testing.T) {
-	up := newUpstream(t)
+// Requests the proxy refuses without asking Immich test nothing, so they don't
+// count. Those Immich refuses do.
+func TestOnlyImmichRefusalsCount(t *testing.T) {
+	up := passwordUpstream(t)
 	p := newTestProxy(t, up, func(c *Config) { c.FailLimit = 2 })
-	for i := 0; i < 5; i++ {
-		if w := do(p, get("/wp-login.php")); w.Code != 404 {
-			t.Fatalf("probe %d: got %d", i, w.Code)
+	for i := range 5 {
+		for _, c := range []struct {
+			target string
+			want   int
+		}{
+			{"/wp-login.php", 404},
+			{"/api/users/me", 404},
+			{"/api/shared-links/me", 401}, // no key
+			{"/api/shared-links/me?key=short", 400},
+			{"/api/assets/" + testAsset + "?new=1&key=" + testKey, 400},
+		} {
+			if w := do(p, get(c.target)); w.Code != c.want {
+				t.Fatalf("%s, round %d: got %d, want %d", c.target, i, w.Code, c.want)
+			}
 		}
 	}
-	if w := do(p, get("/api/server/config")); w.Code != 200 {
-		t.Errorf("after web probes: got %d, want 200", w.Code)
+	if n := up.count(); n != 0 {
+		t.Errorf("%d refused requests reached upstream", n)
 	}
-	for i := 0; i < 2; i++ {
-		do(p, get("/api/users/me"))
-	}
+	do(p, get(cookieTargets["shared-links/me"])) // refused by Immich
+	do(p, get(cookieTargets["content"]))         // refused by the share check
 	if w := do(p, get("/api/server/config")); w.Code != http.StatusTooManyRequests {
-		t.Errorf("after API failures: got %d, want 429", w.Code)
+		t.Errorf("after two denials: got %d, want 429", w.Code)
 	}
 }
 
@@ -878,7 +890,7 @@ func TestRateLimitLogRedacted(t *testing.T) {
 	cfg := testConfig(t, up)
 	cfg.FailLimit = 1
 	p := New(cfg, slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	do(p, get("/api/nope"))
+	p.limiter.fail(testIP, nil)
 	if w := do(p, get("/api/nope?apiKey=SECRET")); w.Code != http.StatusTooManyRequests {
 		t.Fatalf("got %d, want 429", w.Code)
 	}
@@ -978,10 +990,10 @@ func TestShareEntryPage404sRateLimited(t *testing.T) {
 }
 
 func TestRateLimitIPv6Prefix(t *testing.T) {
-	up := newUpstream(t)
+	up := passwordUpstream(t)
 	p := newTestProxy(t, up, func(c *Config) { c.FailLimit = 3 })
 	for i := range 3 {
-		r := get("/api/users/me")
+		r := get(cookieTargets["shared-links/me"])
 		r.RemoteAddr = "[2001:db8:1:2::" + strconv.Itoa(i+1) + "]:1"
 		do(p, r)
 	}
@@ -1119,5 +1131,136 @@ func TestSlowDownloadsNotLimited(t *testing.T) {
 		case code := <-codes:
 			t.Fatalf("download %d: got %d while earlier ones were running", i, code)
 		}
+	}
+}
+
+func withTokens(r *http.Request, sep string, tokens ...string) *http.Request {
+	r.Header.Set("Cookie", sharedLinkCookie+"="+strings.Join(tokens, sep))
+	return r
+}
+
+func numbered(prefix string, n int) []string {
+	var s []string
+	for i := range n {
+		s = append(s, prefix+strconv.Itoa(i))
+	}
+	return s
+}
+
+// The routes on which a share cookie is tested.
+var cookieTargets = map[string]string{
+	"shared-links/me": "/api/shared-links/me?key=" + testKey,
+	"content":         "/api/assets/" + testAsset + "?key=" + testKey,
+}
+
+// countCookies returns how many requests with a share cookie reached Immich.
+func countCookies(up *upstream) int {
+	up.mu.Lock()
+	defer up.mu.Unlock()
+	n := 0
+	for _, r := range up.reqs {
+		if r.header.Get("Cookie") != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// A cookie with more guesses than the limit is not tested, and blocks the IP.
+func TestPackedCookieLocksOut(t *testing.T) {
+	for name, target := range cookieTargets {
+		for _, sep := range []string{",", "%2C", "%2c", "; " + sharedLinkCookie + "="} {
+			t.Run(name+" "+sep, func(t *testing.T) {
+				up := passwordUpstream(t)
+				p := newTestProxy(t, up, func(c *Config) { c.FailLimit = 5 })
+				if w := do(p, withTokens(get(target), sep, numbered("guess", 6)...)); w.Code != http.StatusTooManyRequests {
+					t.Errorf("packed cookie: got %d, want 429", w.Code)
+				}
+				if n := countCookies(up); n != 0 {
+					t.Errorf("%d packed cookies reached upstream", n)
+				}
+				if w := do(p, get("/api/server/config")); w.Code != http.StatusTooManyRequests {
+					t.Errorf("afterwards: got %d, want 429", w.Code)
+				}
+			})
+		}
+	}
+}
+
+// Each token in a denied cookie is a failure, but only the first time.
+func TestCookieTokensCounted(t *testing.T) {
+	for name, target := range cookieTargets {
+		t.Run(name, func(t *testing.T) {
+			p := newTestProxy(t, passwordUpstream(t), func(c *Config) { c.FailLimit = 10 })
+			failures := func() int { return p.limiter.limit - p.limiter.room(p.limiter.entries["203.0.113.7"]) }
+			do(p, withTokens(get(target), ",", numbered("a", 4)...))
+			if n := failures(); n != 4 {
+				t.Errorf("four tokens: %d failures, want 4", n)
+			}
+			do(p, withTokens(get(target), ",", numbered("a", 4)...))
+			if n := failures(); n != 5 {
+				t.Errorf("same tokens again: %d failures, want 5", n)
+			}
+			do(p, withTokens(get(target), ",", numbered("a", 6)...))
+			if n := failures(); n != 7 {
+				t.Errorf("two new tokens: %d failures, want 7", n)
+			}
+			if len(p.limiter.pending) != 0 {
+				t.Errorf("places not released: %v", p.limiter.pending)
+			}
+		})
+	}
+}
+
+// Tokens for other shares cost nothing while the request succeeds, and only
+// one failure when it is refused for another reason.
+func TestCookieTokensFreeOnSuccess(t *testing.T) {
+	up := newUpstream(t)
+	status := http.StatusOK
+	up.respond = func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/shared-links/me" {
+			if !strings.Contains(r.Header.Get("Cookie"), "good") {
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+			return
+		}
+		w.WriteHeader(status)
+	}
+	p := newTestProxy(t, up, func(c *Config) { c.FailLimit = 6; c.ShareCheckTTL = 0 })
+	tokens := append(numbered("other", 4), "good")
+	for range 10 {
+		for name, target := range cookieTargets {
+			if w := do(p, withTokens(get(target), "%2C", tokens...)); w.Code != http.StatusOK {
+				t.Fatalf("%s: got %d", name, w.Code)
+			}
+		}
+	}
+	if e := p.limiter.entries["203.0.113.7"]; e != nil && p.limiter.room(e) != p.limiter.limit {
+		t.Error("successful requests counted as failures")
+	}
+	status = http.StatusBadRequest
+	do(p, withTokens(get(cookieTargets["content"]), ",", tokens...))
+	if n := p.limiter.limit - p.limiter.room(p.limiter.entries["203.0.113.7"]); n != 1 {
+		t.Errorf("bad asset ID: %d failures, want 1", n)
+	}
+}
+
+// Forms that would hide the number of tokens from the proxy.
+func TestMalformedShareCookieStripped(t *testing.T) {
+	for _, v := range []string{
+		`j:"a\u002cb"`, `j%3A%22a%5Cu002cb%22`, "a%252Cb", `"a,b"`, "a%2", "a%00b", "a b",
+	} {
+		up := newUpstream(t)
+		p := newTestProxy(t, up, nil)
+		do(p, withTokens(get(cookieTargets["shared-links/me"]), "", v))
+		if got := up.last(t).header.Get("Cookie"); got != "" {
+			t.Errorf("%s: forwarded as %q", v, got)
+		}
+	}
+	// As Immich sets it.
+	up := newUpstream(t)
+	do(newTestProxy(t, up, nil), withTokens(get(cookieTargets["shared-links/me"]), "%2C", "aB%2B%2F9%3D", "c%3D"))
+	if got, want := up.last(t).header.Get("Cookie"), sharedLinkCookie+"=aB%2B%2F9%3D%2Cc%3D"; got != want {
+		t.Errorf("valid cookie: got %q, want %q", got, want)
 	}
 }
