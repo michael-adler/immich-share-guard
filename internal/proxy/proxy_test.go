@@ -686,6 +686,7 @@ func TestUploadRejected(t *testing.T) {
 		{"repeated field", with(formPart{"isFavorite", "", "false"})},
 		{"no file", uploadForm("")[:3]},
 		{"no dates", uploadForm("data")[2:]},
+		{"long file name", append(uploadForm("")[:3], formPart{"assetData", strings.Repeat("a", 1025), "data"})},
 		{"no file name", append(uploadForm("")[:3], formPart{"assetData", "", "data"})},
 		{"bad date", append([]formPart{{"fileCreatedAt", "", "yesterday"}}, uploadForm("data")[1:]...)},
 		{"favorite", append([]formPart{{"isFavorite", "", "true"}}, uploadForm("data")...)},
@@ -698,6 +699,63 @@ func TestUploadRejected(t *testing.T) {
 	}
 	if n := up.countPath("/api/assets"); n != 0 {
 		t.Errorf("%d rejected uploads reached upstream", n)
+	}
+}
+
+func TestUploadAccepted(t *testing.T) {
+	up := newUpstream(t)
+	p := newTestProxy(t, up, func(c *Config) { c.AllowUpload = true })
+	long := strings.Repeat("\u5199", 251) + ".jpg" // 255 characters, 757 bytes
+	for name, parts := range map[string][]formPart{
+		"no isFavorite":  append(uploadForm("")[:2], formPart{"assetData", "a.jpg", "data"}),
+		"long file name": append(uploadForm("")[:3], formPart{"assetData", long, "data"}),
+	} {
+		if w := do(p, uploadRequest(t, parts)); w.Code != 200 {
+			t.Errorf("%s: got %d %s", name, w.Code, w.Body)
+		}
+	}
+}
+
+func TestUploadChecksumHeader(t *testing.T) {
+	up := newUpstream(t)
+	p := newTestProxy(t, up, func(c *Config) { c.AllowUpload = true })
+	r := uploadRequest(t, uploadForm("data"))
+	r.Header.Set("X-Immich-Checksum", "2jmj7l5rSw0yVb/vlWAYkK/YBwk=")
+	if w := do(p, r); w.Code != http.StatusBadRequest {
+		t.Errorf("got %d", w.Code)
+	}
+	if n := up.countPath("/api/assets"); n != 0 {
+		t.Error("request reached upstream")
+	}
+}
+
+// Rejections that a changed web UI would cause are logged as drift.
+func TestUploadDrift(t *testing.T) {
+	form := uploadForm("data")
+	for _, c := range []struct {
+		name  string
+		parts []formPart
+		drift bool
+	}{
+		{"missing date", form[1:], true},
+		{"date after the file", []formPart{form[0], form[3], form[1]}, true},
+		{"isFavorite after the file", []formPart{form[0], form[1], form[3], form[2]}, true},
+		{"unknown field after the file", append(uploadForm("data"), formPart{"foo", "", "1"}), true},
+		{"no file", form[:3], true},
+		{"sidecar", append([]formPart{{"sidecarData", "a.xmp", "<x/>"}}, form...), false},
+		{"sidecar after the file", append(uploadForm("data"), formPart{"sidecarData", "a.xmp", "<x/>"}), false},
+	} {
+		up := newUpstream(t)
+		cfg := testConfig(t, up)
+		cfg.AllowUpload = true
+		var logs bytes.Buffer
+		p := New(cfg, slog.New(slog.NewTextHandler(&logs, nil)))
+		if w := do(p, uploadRequest(t, c.parts)); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: got %d", c.name, w.Code)
+		}
+		if got := strings.Contains(logs.String(), driftMsg); got != c.drift {
+			t.Errorf("%s: logged as drift: %v, want %v\n%s", c.name, got, c.drift, logs.String())
+		}
 	}
 }
 

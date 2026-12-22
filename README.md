@@ -52,9 +52,10 @@ The proxy narrows what reaches Immich:
   `shared-links/login`) are parsed with exact field names, and re-encoded, so
   Immich only parses input the proxy produced.
 - **Uploads checked.** With `SHARE_GUARD_ALLOW_UPLOAD`, only the form fields
-  the share page sends are accepted. A sidecar file, visibility or custom
-  metadata is refused. Files over `SHARE_GUARD_MAX_UPLOAD`, if set, are cut off. The
-  file's contents aren't inspected, and there is no limit on the total.
+  the share page sends are accepted. A sidecar file, visibility, custom
+  metadata, or the `x-immich-checksum` header is refused. Files over
+  `SHARE_GUARD_MAX_UPLOAD`, if set, are cut off. The file's contents aren't
+  inspected, and there is no limit on the total.
 - **Response scrubbing.** In every JSON API response, `originalPath` (the
   server filesystem path) is reduced to its file name, and any other string
   field ending in `Path` is blanked. The web UI only uses `originalPath` for

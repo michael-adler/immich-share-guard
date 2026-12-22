@@ -245,13 +245,22 @@ func analyzeSpec(raw []byte, routes []*route) (*specInfo, []driftIssue, error) {
 
 		headers := op.params("header")
 		for _, name := range sortedKeys(headers) {
-			if _, ok := rt.headers[name]; !ok {
-				add(id, "unreviewed header parameter", "%q", name)
+			if _, ok := rt.headers[name]; ok {
+				continue
 			}
+			if _, ok := rt.denyHeaders[name]; ok {
+				continue
+			}
+			add(id, "unreviewed header parameter", "%q", name)
 		}
 		for _, name := range sortedKeys(rt.headers) {
 			if !headers[name] {
 				add(id, "allowed header not in spec", "%q", name)
+			}
+		}
+		for _, name := range sortedKeys(rt.denyHeaders) {
+			if !headers[name] {
+				add(id, "denied header not in spec", "%q", name)
 			}
 		}
 

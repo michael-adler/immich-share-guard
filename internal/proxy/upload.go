@@ -22,23 +22,34 @@ const (
 	uploadFile = "assetData"
 	// Limit for everything before the file's contents.
 	maxUploadFields = 64 << 10
+	// In bytes. Some file systems allow 255 characters, not bytes.
+	maxUploadName = 1024
 )
 
 var errUploadTooLarge = errors.New("upload too large")
 
-// uploadFields validates the form fields. The web UI sends all of them.
+// uploadError is why the proxy cut off an upload it was forwarding.
+type uploadError struct{ err error }
+
+func (e *uploadError) Error() string { return e.err.Error() }
+func (e *uploadError) Unwrap() error { return e.err }
+
+// uploadFields validates the form fields. uploadRequired lists those Immich
+// requires.
 var uploadFields = map[string]validator{
 	"fileCreatedAt":  vDateTime,
 	"fileModifiedAt": vDateTime,
 	"isFavorite":     oneOf("false"),
 }
 
+var uploadRequired = []string{"fileCreatedAt", "fileModifiedAt"}
+
 var uploadPolicy = bodyPolicy{
 	allowed: append(sortedKeys(uploadFields), uploadFile),
 	deny: map[string]string{
 		"duration":         "not sent by the share page",
 		"filename":         "would override the file's own name",
-		"livePhotoVideoId": "not sent by the share page",
+		"livePhotoVideoId": "would hide that video from the owner's timeline",
 		"metadata":         "not sent by the share page",
 		"sidecarData":      "a sidecar can override the file's metadata",
 		"visibility":       "would hide the upload from the owner's timeline",
@@ -47,7 +58,7 @@ var uploadPolicy = bodyPolicy{
 
 // canonUpload checks the form up to the start of the file and replaces the
 // body with a re-encoded one. In log-only mode the original is forwarded.
-func (p *Proxy) canonUpload(r *http.Request, info *reqInfo) verdict {
+func (p *Proxy) canonUpload(r *http.Request) verdict {
 	mt, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mt != "multipart/form-data" {
 		return reject(http.StatusUnsupportedMediaType, "content type must be multipart/form-data")
@@ -64,17 +75,13 @@ func (p *Proxy) canonUpload(r *http.Request, info *reqInfo) verdict {
 
 	orig := r.Body
 	head := &headReader{r: orig, recording: true}
-	body, contentType, err := p.uploadBody(multipart.NewReader(head, params["boundary"]), info)
+	body, contentType, err := p.uploadBody(multipart.NewReader(head, params["boundary"]))
 	head.recording = false
-	if err != nil || p.cfg.LogOnly {
+	if p.cfg.LogOnly {
 		r.Body = readCloser{io.MultiReader(bytes.NewReader(head.buf.Bytes()), orig), orig}
 	}
 	if err != nil {
-		var fe *fieldError
-		if errors.As(err, &fe) && fe.reason == "" {
-			return drifted(http.StatusBadRequest, "invalid upload: "+err.Error())
-		}
-		return reject(http.StatusBadRequest, "invalid upload: "+err.Error())
+		return rejectBody("upload", err)
 	}
 	if !p.cfg.LogOnly {
 		r.Body = readCloser{body, orig}
@@ -87,14 +94,14 @@ func (p *Proxy) canonUpload(r *http.Request, info *reqInfo) verdict {
 }
 
 // uploadBody reads the fields and returns the re-encoded form.
-func (p *Proxy) uploadBody(mr *multipart.Reader, info *reqInfo) (io.Reader, string, error) {
+func (p *Proxy) uploadBody(mr *multipart.Reader) (io.Reader, string, error) {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	seen := map[string]bool{}
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
-			return nil, "", errors.New(uploadFile + " missing")
+			return nil, "", &fieldError{field: uploadFile, problem: "missing"}
 		}
 		if err != nil {
 			return nil, "", err
@@ -104,9 +111,9 @@ func (p *Proxy) uploadBody(mr *multipart.Reader, info *reqInfo) (io.Reader, stri
 			return nil, "", err
 		}
 		if name == uploadFile {
-			for _, f := range sortedKeys(uploadFields) {
+			for _, f := range uploadRequired {
 				if !seen[f] {
-					return nil, "", fmt.Errorf("%s missing before %s", f, uploadFile)
+					return nil, "", &fieldError{field: f, problem: "missing or misplaced"}
 				}
 			}
 			if err := checkUploadName(part.FileName()); err != nil {
@@ -119,7 +126,7 @@ func (p *Proxy) uploadBody(mr *multipart.Reader, info *reqInfo) (io.Reader, stri
 			if err := mw.Close(); err != nil {
 				return nil, "", err
 			}
-			file := &uploadReader{mr: mr, file: part, left: math.MaxInt64, info: info}
+			file := &uploadReader{mr: mr, file: part, left: math.MaxInt64}
 			if p.cfg.MaxUpload > 0 {
 				file.left = p.cfg.MaxUpload
 			}
@@ -144,7 +151,7 @@ func (p *Proxy) uploadBody(mr *multipart.Reader, info *reqInfo) (io.Reader, stri
 }
 
 func checkUploadName(name string) error {
-	if name == "" || len(name) > 255 || !utf8.ValidString(name) {
+	if name == "" || len(name) > maxUploadName || !utf8.ValidString(name) {
 		return errors.New("file name missing, too long, or not UTF-8")
 	}
 	for _, r := range name {
@@ -183,7 +190,6 @@ type uploadReader struct {
 	mr   *multipart.Reader
 	file io.Reader
 	left int64
-	info *reqInfo
 }
 
 func (u *uploadReader) Read(b []byte) (int, error) {
@@ -193,14 +199,16 @@ func (u *uploadReader) Read(b []byte) (int, error) {
 	case u.left < 0:
 		n, err = 0, errUploadTooLarge
 	case errors.Is(err, io.EOF):
-		if _, next := u.mr.NextPart(); next == nil {
-			err = errors.New("unexpected part after " + uploadFile)
+		if part, next := u.mr.NextPart(); next == nil {
+			if err = uploadPolicy.check(part.FormName()); err == nil {
+				err = &fieldError{field: part.FormName(), problem: "misplaced"}
+			}
 		} else if next != io.EOF {
 			err = next
 		}
 	}
 	if err != nil && err != io.EOF {
-		u.info.uploadErr.CompareAndSwap(nil, &err)
+		err = &uploadError{err}
 	}
 	return n, err
 }
