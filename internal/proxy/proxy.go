@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -52,6 +53,7 @@ type reqInfo struct {
 	// guesses are the share cookie's tokens, if the request tests them. Each
 	// one counts as a failure if Immich denies the request.
 	guesses []guess
+	body    *idleBody // the client's body, if the route takes one
 }
 
 type ctxKey struct{}
@@ -85,6 +87,7 @@ type Proxy struct {
 	rp        *httputil.ReverseProxy
 	spec      atomic.Pointer[specInfo] // set by WatchSpec, nil until then
 
+	timeouts                   timeouts
 	specRetryMin, specRetryMax time.Duration // WatchSpec backoff
 }
 
@@ -99,6 +102,7 @@ func New(cfg Config, log *slog.Logger) *Proxy {
 		shares:    newShareChecker(cfg.Upstream, transport, cfg.ShareCheckTTL),
 		transport: transport,
 
+		timeouts:     defaultTimeouts,
 		specRetryMin: 5 * time.Second,
 		specRetryMax: 5 * time.Minute,
 	}
@@ -118,7 +122,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.limiter.blocked(info.ip) {
 		if !p.cfg.LogOnly {
 			p.log.Debug("rate limited", requestAttrs(r, info.ip)...)
-			writeError(w, http.StatusTooManyRequests)
+			p.refuse(w, r, http.StatusTooManyRequests)
 			return
 		}
 		p.log.Warn("would rate limit", requestAttrs(r, info.ip)...)
@@ -133,14 +137,26 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if v.status == 0 {
 		v = p.admit(r, info)
 	}
+	if v.status == 0 {
+		v = p.checkBody(w, r, info)
+	}
 	p.logVerdict(v, r, info)
 	if v.status != 0 && !p.cfg.LogOnly {
-		writeError(w, v.status)
+		p.refuse(w, r, v.status)
 		return
 	}
 
 	r = r.WithContext(context.WithValue(r.Context(), ctxKey{}, info))
 	p.rp.ServeHTTP(w, r)
+}
+
+// refuse answers a request that isn't forwarded. The server reads some of an
+// unread body before it reuses the connection, so that gets a time limit.
+func (p *Proxy) refuse(w http.ResponseWriter, r *http.Request, status int) {
+	if hasBody(r) {
+		setReadDeadline(w, p.timeouts.refuse)
+	}
+	writeError(w, status)
 }
 
 // admit decides whether a request that passed check may be forwarded now. It
@@ -237,18 +253,25 @@ func (p *Proxy) fail(info *reqInfo) {
 	}
 }
 
-// check validates a sanitized request. It may replace the request's query
-// and body with canonical versions. On a body validation failure the
-// original body is restored, so log-only mode can forward it.
+// check validates a sanitized request, except for the contents of its body
+// (see checkBody). It may replace the request's query with a canonical version.
 func (p *Proxy) check(r *http.Request, info *reqInfo) verdict {
 	path := r.URL.Path
 	if r.URL.RawPath != "" || strings.Contains(path, "//") || strings.Contains(path, "/.") ||
 		strings.ContainsAny(path, "\\\x00") {
 		return reject(http.StatusNotFound, "suspicious path")
 	}
-	if path == "/api" || strings.HasPrefix(path, "/api/") {
-		info.api = true
-		return p.checkAPI(r, info)
+	// Set before anything below can fail, because in log-only mode it decides
+	// whether the response is scrubbed.
+	info.api = path == "/api" || strings.HasPrefix(path, "/api/")
+	// ReverseProxy removes query parameters it can't parse, so Immich would
+	// get a different URL from the one checked here.
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return reject(http.StatusBadRequest, "malformed query string")
+	}
+	if info.api {
+		return p.checkAPI(r, info, q)
 	}
 	return p.checkWeb(r)
 }
@@ -279,7 +302,7 @@ func (p *Proxy) unmatchedAPI(method, rel string) verdict {
 	return reject(http.StatusNotFound, "API route not allowed")
 }
 
-func (p *Proxy) checkAPI(r *http.Request, info *reqInfo) verdict {
+func (p *Proxy) checkAPI(r *http.Request, info *reqInfo, q url.Values) verdict {
 	rel := strings.TrimPrefix(r.URL.Path, "/api/")
 	rt := matchRoute(p.routes, r.Method, rel)
 	if rt == nil {
@@ -287,10 +310,6 @@ func (p *Proxy) checkAPI(r *http.Request, info *reqInfo) verdict {
 	}
 	info.route = rt
 
-	q, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		return reject(http.StatusBadRequest, "malformed query string")
-	}
 	for _, name := range sortedKeys(q) {
 		vals := q[name]
 		if len(vals) != 1 {
@@ -344,19 +363,8 @@ func (p *Proxy) checkAPI(r *http.Request, info *reqInfo) verdict {
 	if rt.body != bodyNone && r.Header.Get("Content-Encoding") != "" {
 		return reject(http.StatusUnsupportedMediaType, "encoded request body")
 	}
-	switch rt.body {
-	case bodyNone:
-		if hasBody(r) {
-			return reject(http.StatusBadRequest, "unexpected body")
-		}
-	case bodyUpload:
-		if v := p.canonUpload(r); v.status != 0 {
-			return v
-		}
-	case bodyCanon:
-		if v := p.canonBody(r, rt); v.status != 0 {
-			return v
-		}
+	if rt.body == bodyNone && hasBody(r) {
+		return reject(http.StatusBadRequest, "unexpected body")
 	}
 
 	// Forward a canonical query string, so Immich parses exactly what was checked.
@@ -396,11 +404,33 @@ func (p *Proxy) checkShare(r *http.Request, info *reqInfo) verdict {
 	}
 }
 
+// checkBody validates the request's body and replaces it with a canonical
+// version. If that fails, the original body is restored, so log-only mode can
+// forward it. It must run after admit. Otherwise a client without a valid
+// share key could make the proxy buffer large bodies. A login has no share
+// check, but it holds a place in the failure limit while its body is read,
+// which bounds how many one client can have open.
+func (p *Proxy) checkBody(w http.ResponseWriter, r *http.Request, info *reqInfo) verdict {
+	if info.route == nil || info.route.body == bodyNone {
+		return allow
+	}
+	info.body = &idleBody{ReadCloser: r.Body, w: w, limit: p.timeouts.idle}
+	r.Body = info.body
+	if info.route.body == bodyUpload {
+		return p.canonUpload(r)
+	}
+	return p.canonBody(r, info.route)
+}
+
 func (p *Proxy) canonBody(r *http.Request, rt *route) verdict {
+	limit := p.cfg.MaxBody
+	if rt.maxBody > 0 {
+		limit = min(limit, rt.maxBody)
+	}
 	orig := r.Body
-	raw, tooLarge, err := readLimited(orig, p.cfg.MaxBody)
+	raw, tooLarge, err := readLimited(orig, limit)
 	if err != nil {
-		return reject(http.StatusBadRequest, "reading body: "+err.Error())
+		return reject(bodyErrorStatus(err), "reading body: "+err.Error())
 	}
 	r.Body = unread(raw, orig) // for log-only mode, if the body is rejected
 	if tooLarge {
@@ -625,6 +655,11 @@ func filterSetCookies(h http.Header) {
 }
 
 func (p *Proxy) errorHandler(w http.ResponseWriter, r *http.Request, err error) {
+	// The server cancels the request when reading its body fails, so one that
+	// timed out would look as if the client had gone away.
+	if info, _ := r.Context().Value(ctxKey{}).(*reqInfo); info != nil && info.body != nil && info.body.timedOut.Load() {
+		err = &uploadError{os.ErrDeadlineExceeded}
+	}
 	if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
 		// The client went away, e.g. it scrolled past a timeline bucket or
 		// seeked in a video. Nothing to report and nobody to answer.
@@ -634,15 +669,12 @@ func (p *Proxy) errorHandler(w http.ResponseWriter, r *http.Request, err error) 
 	// The transport returns errors from reading the request body unchanged.
 	var ue *uploadError
 	if errors.As(err, &ue) {
-		status := http.StatusBadRequest
-		if errors.Is(ue, errUploadTooLarge) {
-			status = http.StatusRequestEntityTooLarge
-		}
+		status := bodyErrorStatus(ue)
 		attrs := []any{"status", status, "reason", ue, "ip", p.clientIP(r), "url", redactURL(r.URL)}
 		if isFieldDrift(ue) {
-			p.log.Warn(driftMsg+": upload cut off", attrs...)
+			p.log.Warn(driftMsg+": request body cut off", attrs...)
 		} else {
-			p.log.Info("upload cut off", attrs...)
+			p.log.Info("request body cut off", attrs...)
 		}
 		writeError(w, status)
 		return

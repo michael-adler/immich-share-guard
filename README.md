@@ -50,7 +50,9 @@ The proxy narrows what reaches Immich:
 - **Canonical requests.** Query strings are re-encoded after validation.
   JSON and form bodies (`download/info`, `download/archive`,
   `shared-links/login`) are parsed with exact field names, and re-encoded, so
-  Immich only parses input the proxy produced.
+  Immich only parses input the proxy produced. A body is read only after the
+  share check has passed, except for the small login body, and a client that
+  sends nothing for a minute in the middle of one is disconnected.
 - **Uploads checked.** With `SHARE_GUARD_ALLOW_UPLOAD`, only the form fields
   the share page sends are accepted. A sidecar file, visibility, custom
   metadata, or the `x-immich-checksum` header is refused. Files over

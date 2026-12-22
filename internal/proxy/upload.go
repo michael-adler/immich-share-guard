@@ -28,7 +28,8 @@ const (
 
 var errUploadTooLarge = errors.New("upload too large")
 
-// uploadError is why the proxy cut off an upload it was forwarding.
+// uploadError is why the proxy cut off a request body, normally an upload, that
+// it was forwarding.
 type uploadError struct{ err error }
 
 func (e *uploadError) Error() string { return e.err.Error() }

@@ -315,7 +315,7 @@ func main() {
 		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 		// No ReadTimeout/WriteTimeout: originals, videos, and zip archives can
-		// take a long time to transfer.
+		// take a long time to transfer. The proxy limits request bodies itself.
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

@@ -980,6 +980,41 @@ func TestShareEntryPage404sRateLimited(t *testing.T) {
 	}
 }
 
+// ReverseProxy removes unparsable query parameters, so without a check, these
+// would reach Immich as guesses that held no place in the failure limit.
+func TestMalformedQueryRejected(t *testing.T) {
+	up := newUpstream(t)
+	p := newTestProxy(t, up, func(c *Config) { c.AllowSlugs = true })
+	for _, path := range []string{"/s/guess", "/share/" + testKey, "/api/server/config"} {
+		for _, query := range []string{";", "a;b", "%zz"} {
+			r := get(path)
+			r.URL.RawQuery = query
+			if w := do(p, r); w.Code != http.StatusBadRequest {
+				t.Errorf("%s?%s: status %d, want 400", path, query, w.Code)
+			}
+		}
+	}
+	if n := up.count(); n != 0 {
+		t.Errorf("%d requests reached Immich", n)
+	}
+}
+
+// A malformed query is forwarded in log-only mode, and the response must still
+// be scrubbed.
+func TestMalformedQueryScrubbedInLogMode(t *testing.T) {
+	up := newUpstream(t)
+	up.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"email":"user@example.com"}`)
+	}
+	p := newTestProxy(t, up, func(c *Config) { c.LogOnly = true })
+	r := get("/api/albums/" + testAlbum)
+	r.URL.RawQuery = "key=" + testKey + "&a;b"
+	if body := do(p, r).Body.String(); strings.Contains(body, "user@") {
+		t.Errorf("response not scrubbed: %s", body)
+	}
+}
+
 func TestRateLimitIPv6Prefix(t *testing.T) {
 	up := passwordUpstream(t)
 	p := newTestProxy(t, up, func(c *Config) { c.FailLimit = 3 })

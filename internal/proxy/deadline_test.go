@@ -1,0 +1,190 @@
+package proxy
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+// rawRequest sends head and the start of a body over its own connection, and
+// returns the response. The body is never finished. It fails if there is no
+// response within 5 seconds, or if the server then keeps the connection.
+func rawRequest(t *testing.T, srv *httptest.Server, head, body string) *http.Response {
+	t.Helper()
+	c, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(c, head+"\r\n\r\n"+body); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("no response to a stalled body: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if _, err := br.ReadByte(); err == nil {
+		t.Error("unexpected data after the response")
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Error("connection left open")
+	}
+	return resp
+}
+
+func postHead(path, contentType string, length int) string {
+	return fmt.Sprintf("POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: %s\r\nContent-Length: %d",
+		path, contentType, length)
+}
+
+const testBoundary = "XXXX"
+
+func uploadStart() string {
+	var b strings.Builder
+	for _, f := range uploadRequired {
+		fmt.Fprintf(&b, "--%s\r\nContent-Disposition: form-data; name=%q\r\n\r\n2026-01-02T03:04:05.000Z\r\n", testBoundary, f)
+	}
+	fmt.Fprintf(&b, "--%s\r\nContent-Disposition: form-data; name=%q; filename=\"a.jpg\"\r\n\r\ndata", testBoundary, uploadFile)
+	return b.String()
+}
+
+func TestStalledBodies(t *testing.T) {
+	const multi = "multipart/form-data; boundary=" + testBoundary
+	short, long := 200*time.Millisecond, time.Hour
+	for _, tc := range []struct {
+		name, path, contentType, body string
+		length                        int
+		denied                        bool
+		timeouts                      timeouts
+		want                          int
+	}{
+		// With a denied share, the body isn't waited for at all.
+		{"denied download", "/api/download/info", typeJSON, `{"assetIds":[`, 1000, true, timeouts{long, short}, 401},
+		{"denied upload", "/api/assets", multi, "--" + testBoundary, 1000, true, timeouts{long, short}, 401},
+		{"download", "/api/download/info", typeJSON, `{"assetIds":[`, 1000, false, timeouts{short, short}, 408},
+		{"login", "/api/shared-links/login", typeJSON, `{"password":`, 1000, false, timeouts{short, short}, 408},
+		{"upload fields", "/api/assets", multi, "--" + testBoundary, 1000, false, timeouts{short, short}, 408},
+		{"upload file", "/api/assets", multi, uploadStart(), 100_000, false, timeouts{short, short}, 408},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			up := newUpstream(t)
+			if tc.denied {
+				up.respond = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(401) }
+			}
+			p := newTestProxy(t, up, func(c *Config) { c.AllowUpload = true })
+			p.timeouts = tc.timeouts
+			srv := httptest.NewServer(p)
+			defer srv.Close()
+			resp := rawRequest(t, srv, postHead(tc.path+"?key="+testKey, tc.contentType, tc.length), tc.body)
+			if resp.StatusCode != tc.want {
+				t.Errorf("status %d, want %d", resp.StatusCode, tc.want)
+			}
+		})
+	}
+}
+
+// The limits must not outlast the body: Immich may take longer to answer.
+func TestBodyDeadlineCleared(t *testing.T) {
+	upload := uploadStart() + "\r\n--" + testBoundary + "--\r\n"
+	for _, tc := range []struct{ name, path, contentType, body string }{
+		{"download", "/api/download/info", typeJSON, `{"assetIds":["` + testAsset + `"]}`},
+		{"upload", "/api/assets", "multipart/form-data; boundary=" + testBoundary, upload},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			up := newUpstream(t)
+			up.respond = func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					time.Sleep(600 * time.Millisecond)
+				}
+			}
+			p := newTestProxy(t, up, func(c *Config) { c.AllowUpload = true })
+			p.timeouts = timeouts{200 * time.Millisecond, 200 * time.Millisecond}
+			srv := httptest.NewServer(p)
+			defer srv.Close()
+			for range 2 { // the second reuses the connection
+				resp, err := srv.Client().Post(srv.URL+tc.path+"?key="+testKey, tc.contentType, strings.NewReader(tc.body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != 200 {
+					t.Errorf("status %d", resp.StatusCode)
+				}
+			}
+		})
+	}
+}
+
+// A slow client that keeps sending isn't cut off, even if the whole body takes
+// longer than the limit.
+func TestSlowBody(t *testing.T) {
+	ids := strings.Repeat(`"`+testAsset+`",`, 9) + `"` + testAsset + `"`
+	for _, tc := range []struct{ name, path, contentType, start, end string }{
+		{"download", "/api/download/info", typeJSON, `{"assetIds":[` + ids, `]}`},
+		{"upload", "/api/assets", "multipart/form-data; boundary=" + testBoundary,
+			uploadStart(), "\r\n--" + testBoundary + "--\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			up := newUpstream(t)
+			p := newTestProxy(t, up, func(c *Config) { c.AllowUpload = true })
+			p.timeouts.idle = 500 * time.Millisecond
+			srv := httptest.NewServer(p)
+			defer srv.Close()
+			pr, pw := io.Pipe()
+			go func() {
+				_, _ = io.WriteString(pw, tc.start)
+				for range 10 {
+					time.Sleep(100 * time.Millisecond)
+					_, _ = io.WriteString(pw, "  ")
+				}
+				_, _ = io.WriteString(pw, tc.end)
+				pw.Close()
+			}()
+			resp, err := srv.Client().Post(srv.URL+tc.path+"?key="+testKey, tc.contentType, pr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != 200 {
+				t.Errorf("status %d", resp.StatusCode)
+			}
+			got := up.last(t)
+			if got.path != tc.path {
+				t.Fatalf("last request to Immich was %s", got.path)
+			}
+			want := "data" + strings.Repeat("  ", 10)
+			if tc.contentType == typeJSON {
+				want = `{"assetIds":[` + ids + `]}`
+			}
+			if !strings.Contains(got.body, want) {
+				t.Errorf("body incomplete: %q", got.body)
+			}
+		})
+	}
+}
+
+func TestLoginBodyLimit(t *testing.T) {
+	up := newUpstream(t)
+	p := newTestProxy(t, up, nil)
+	login := func(password string) int {
+		return do(p, post("/api/shared-links/login?key="+testKey, typeJSON, `{"password":"`+password+`"}`)).Code
+	}
+	if got := login(strings.Repeat(`\u0061`, maxPassword)); got != 200 {
+		t.Errorf("longest password, escaped: status %d", got)
+	}
+	if got := login(strings.Repeat("a", maxLoginBody)); got != 413 {
+		t.Errorf("large body: status %d, want 413", got)
+	}
+}

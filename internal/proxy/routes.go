@@ -135,6 +135,7 @@ type route struct {
 	body     bodyKind
 	bodyFn   bodyFn
 	bodySpec *bodyPolicy // field decisions, for routes with a body
+	maxBody  int64       // limit for bodyCanon, if lower than Config.MaxBody
 }
 
 // id returns the route's key in the OpenAPI spec, e.g. "GET /assets/{id}".
@@ -217,7 +218,7 @@ func buildRoutes(cfg Config) []*route {
 
 		{method: http.MethodGet, pattern: "shared-links/me", access: accessCookie},
 		{method: http.MethodPost, pattern: "shared-links/login", access: accessLogin,
-			body: bodyCanon, bodyFn: canonLogin, bodySpec: &loginPolicy},
+			body: bodyCanon, bodyFn: canonLogin, bodySpec: &loginPolicy, maxBody: maxLoginBody},
 
 		{method: http.MethodGet, pattern: "albums/{id}"},
 		{method: http.MethodGet, pattern: "albums/{id}/map-markers"},

@@ -15,6 +15,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"reflect"
 	"slices"
 	"strconv"
@@ -23,6 +24,12 @@ import (
 )
 
 const maxAssetIDs = 100_000
+
+const (
+	maxPassword = 1024
+	// JSON can escape each byte of a password as six.
+	maxLoginBody = 6*maxPassword + 1024
+)
 
 const (
 	typeJSON = "application/json"
@@ -60,9 +67,21 @@ func isFieldDrift(err error) bool {
 
 // rejectBody returns the verdict for a body that failed validation.
 func rejectBody(what string, err error) verdict {
-	v := reject(http.StatusBadRequest, "invalid "+what+": "+err.Error())
+	v := reject(bodyErrorStatus(err), "invalid "+what+": "+err.Error())
 	v.drift = isFieldDrift(err)
 	return v
+}
+
+// bodyErrorStatus returns the response status for an error from reading or
+// validating a request body.
+func bodyErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, errUploadTooLarge):
+		return http.StatusRequestEntityTooLarge
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return http.StatusRequestTimeout
+	}
+	return http.StatusBadRequest
 }
 
 func (p *bodyPolicy) check(field string) error {
@@ -182,7 +201,7 @@ var (
 )
 
 func (b *loginBody) validate() error {
-	if b.Password == nil || *b.Password == "" || len(*b.Password) > 1024 {
+	if b.Password == nil || *b.Password == "" || len(*b.Password) > maxPassword {
 		return errors.New("password missing or too long")
 	}
 	return nil
