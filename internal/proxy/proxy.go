@@ -78,14 +78,17 @@ func drifted(status int, reason string) verdict {
 // Proxy is the http.Handler. It strips credentials from each request, checks
 // it, forwards it to Immich, and rewrites the response.
 type Proxy struct {
-	cfg       Config
-	log       *slog.Logger
-	routes    []*route
-	limiter   *failLimiter
-	shares    *shareChecker
-	transport http.RoundTripper
-	rp        *httputil.ReverseProxy
-	spec      atomic.Pointer[specInfo] // set by WatchSpec, nil until then
+	cfg     Config
+	log     *slog.Logger
+	routes  []*route
+	limiter *failLimiter
+	shares  *shareChecker
+	// Separate, so that stripped cookies don't hide the messages about refused
+	// requests.
+	refuseLogs, stripLogs *logLimiter
+	transport             http.RoundTripper
+	rp                    *httputil.ReverseProxy
+	spec                  atomic.Pointer[specInfo] // set by WatchSpec, nil until then
 
 	timeouts                   timeouts
 	specRetryMin, specRetryMax time.Duration // WatchSpec backoff
@@ -101,6 +104,9 @@ func New(cfg Config, log *slog.Logger) *Proxy {
 		limiter:   newFailLimiter(cfg.FailLimit),
 		shares:    newShareChecker(cfg.Upstream, transport, cfg.ShareCheckTTL),
 		transport: transport,
+
+		refuseLogs: newLogLimiter(),
+		stripLogs:  newLogLimiter(),
 
 		timeouts:     defaultTimeouts,
 		specRetryMin: 5 * time.Second,
@@ -129,7 +135,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if stripped := sanitizeRequest(r); len(stripped) > 0 {
-		p.log.Info("stripped credentials", append(requestAttrs(r, info.ip), "items", stripped)...)
+		if n := len(stripped) - maxLogItems; n > 0 {
+			stripped = append(stripped[:maxLogItems], fmt.Sprintf("and %d more", n))
+		}
+		p.logLimited(p.stripLogs, slog.LevelInfo, "stripped credentials", info.ip,
+			append(requestAttrs(r, info.ip), "items", stripped)...)
 	}
 
 	defer p.release(info)
@@ -197,26 +207,29 @@ func (p *Proxy) logVerdict(v verdict, r *http.Request, info *reqInfo) {
 		p.log.Debug("allow", attrs...)
 		return
 	}
-	attrs = append([]any{"status", v.status, "reason", v.reason}, attrs...)
+	attrs = append([]any{"status", v.status, "reason", truncate(v.reason, maxLogReason)}, attrs...)
+	refused := func(level slog.Level, msg string) {
+		p.logLimited(p.refuseLogs, level, msg, info.ip, attrs...)
+	}
 	switch {
 	case v.drift && p.cfg.LogOnly:
-		p.log.Warn(driftMsg+": would block", attrs...)
+		refused(slog.LevelWarn, driftMsg+": would block")
 	case p.cfg.LogOnly:
-		p.log.Warn("would block", attrs...)
+		refused(slog.LevelWarn, "would block")
 	case v.status == http.StatusTooManyRequests:
 		p.log.Debug("rate limited", attrs...)
 	case v.status == http.StatusBadGateway:
-		p.log.Error("share check failed", attrs...)
+		refused(slog.LevelError, "share check failed")
 	case v.drift:
-		p.log.Warn(driftMsg+": blocked", attrs...)
+		refused(slog.LevelWarn, driftMsg+": blocked")
 	default:
-		p.log.Info("blocked", attrs...)
+		refused(slog.LevelInfo, "blocked")
 	}
 }
 
 // requestAttrs returns the log attributes that identify a request.
 func requestAttrs(r *http.Request, ip string) []any {
-	return []any{"ip", ip, "method", r.Method, "url", redactURL(r.URL)}
+	return []any{"ip", ip, "method", truncate(r.Method, maxLogMethod), "url", redactURL(r.URL)}
 }
 
 var tooManyPending = reject(http.StatusTooManyRequests, "too many pending requests")
@@ -257,13 +270,15 @@ func (p *Proxy) fail(info *reqInfo) {
 // (see checkBody). It may replace the request's query with a canonical version.
 func (p *Proxy) check(r *http.Request, info *reqInfo) verdict {
 	path := r.URL.Path
+	// Set before anything below can fail, because in log-only mode it decides
+	// whether the response is scrubbed. Immich ignores case in route names, so
+	// this does too. checkAPI still refuses anything but "/api/".
+	first, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	info.api = strings.EqualFold(first, "api")
 	if r.URL.RawPath != "" || strings.Contains(path, "//") || strings.Contains(path, "/.") ||
 		strings.ContainsAny(path, "\\\x00") {
 		return reject(http.StatusNotFound, "suspicious path")
 	}
-	// Set before anything below can fail, because in log-only mode it decides
-	// whether the response is scrubbed.
-	info.api = path == "/api" || strings.HasPrefix(path, "/api/")
 	// ReverseProxy removes query parameters it can't parse, so Immich would
 	// get a different URL from the one checked here.
 	q, err := url.ParseQuery(r.URL.RawQuery)
@@ -321,6 +336,8 @@ func (p *Proxy) checkAPI(r *http.Request, info *reqInfo, q url.Values) verdict {
 			if !vShareKey(v) {
 				return reject(http.StatusBadRequest, "malformed share key")
 			}
+			// One spelling per key, so the share check is cached once.
+			q.Set("key", canonShareKey(v))
 		case "slug":
 			if !p.cfg.AllowSlugs {
 				return reject(http.StatusBadRequest, "slug access is disabled")
@@ -548,6 +565,11 @@ func (p *Proxy) rewrite(pr *httputil.ProxyRequest) {
 		// JSON API responses are rewritten. Without a client Accept-Encoding,
 		// the transport requests gzip itself and decompresses transparently.
 		pr.Out.Header.Del("Accept-Encoding")
+		if info.route == nil || !info.route.file {
+			// A 304 would confirm a guess at the unscrubbed response, whose
+			// hash is its ETag (see modifyResponse).
+			pr.Out.Header.Del("If-None-Match")
+		}
 	}
 }
 
@@ -609,6 +631,9 @@ func (p *Proxy) modifyResponse(resp *http.Response) error {
 		mediaType(resp.Header.Get("Content-Type")) != typeJSON {
 		return nil
 	}
+	// Immich's ETag is the length and hash of the unscrubbed body, so anyone
+	// could test guesses at the removed values against it.
+	resp.Header.Del("ETag")
 	if resp.Request.Method == http.MethodHead {
 		// No body to scrub, and Immich's Content-Length is that of the
 		// unscrubbed GET body, so it would be wrong.
@@ -670,11 +695,12 @@ func (p *Proxy) errorHandler(w http.ResponseWriter, r *http.Request, err error) 
 	var ue *uploadError
 	if errors.As(err, &ue) {
 		status := bodyErrorStatus(ue)
-		attrs := []any{"status", status, "reason", ue, "ip", p.clientIP(r), "url", redactURL(r.URL)}
+		ip := p.clientIP(r)
+		attrs := append([]any{"status", status, "reason", truncate(ue.Error(), maxLogReason)}, requestAttrs(r, ip)...)
 		if isFieldDrift(ue) {
-			p.log.Warn(driftMsg+": request body cut off", attrs...)
+			p.logLimited(p.refuseLogs, slog.LevelWarn, driftMsg+": request body cut off", ip, attrs...)
 		} else {
-			p.log.Info("request body cut off", attrs...)
+			p.logLimited(p.refuseLogs, slog.LevelInfo, "request body cut off", ip, attrs...)
 		}
 		// The rest of the body may still arrive, and must not be read as another
 		// request. Servers built with Go 1.25 or earlier don't ensure that by
@@ -683,7 +709,8 @@ func (p *Proxy) errorHandler(w http.ResponseWriter, r *http.Request, err error) 
 		writeError(w, status)
 		return
 	}
-	p.log.Error("upstream error", "method", r.Method, "url", redactURL(r.URL), "err", err)
+	ip := p.clientIP(r)
+	p.logLimited(p.refuseLogs, slog.LevelError, "upstream error", ip, append(requestAttrs(r, ip), "err", err)...)
 	writeError(w, http.StatusBadGateway)
 }
 
@@ -755,16 +782,17 @@ var (
 var redactedQuery = append([]string{"password", "slug"}, strippedQuery...)
 
 // redactURL shortens share keys and removes other credentials, so logs don't
-// contain usable ones. It is also used before sanitizeRequest has run.
+// contain usable ones, and limits the length. It is also used before
+// sanitizeRequest has run.
 func redactURL(u *url.URL) string {
 	path := reShareInPath.ReplaceAllString(u.Path, "/share/$1...")
 	path = reSlugInPath.ReplaceAllString(path, "/s/<redacted>")
 	if u.RawQuery == "" {
-		return path
+		return truncate(path, maxLogURL)
 	}
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return path + "?<malformed>"
+		return truncate(path, maxLogURL) + "?<malformed>"
 	}
 	if k := q.Get("key"); k != "" {
 		q.Set("key", truncate(k, 6))
@@ -774,5 +802,5 @@ func redactURL(u *url.URL) string {
 			q.Set(name, "<redacted>")
 		}
 	}
-	return path + "?" + q.Encode()
+	return truncate(path+"?"+q.Encode(), maxLogURL)
 }

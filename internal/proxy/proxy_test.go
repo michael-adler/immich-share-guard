@@ -1291,3 +1291,88 @@ func TestMalformedShareCookieStripped(t *testing.T) {
 		t.Errorf("valid cookie: got %q, want %q", got, want)
 	}
 }
+
+// Immich's ETag on a JSON response is a hash of the unscrubbed body.
+func TestETagHidden(t *testing.T) {
+	const tag = `"c4-TDvYSTRJ4tOsHx4ofHOAyvvoppw"`
+	up := newUpstream(t)
+	contentType := "application/json; charset=utf-8"
+	up.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", tag)
+		w.Header().Set("Content-Type", contentType)
+		if r.Header.Get("If-None-Match") == tag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		_, _ = io.WriteString(w, `{"email":"a@example.com"}`)
+	}
+	p := newTestProxy(t, up, nil)
+	request := func(method, path string) *httptest.ResponseRecorder {
+		r := get("/api/" + path + "?key=" + testKey)
+		r.Method = method
+		r.Header.Set("If-None-Match", tag)
+		return do(p, r)
+	}
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for _, path := range []string{"shared-links/me", "albums/" + testAlbum, "assets/" + testAsset} {
+			w := request(method, path)
+			if w.Code != http.StatusOK || w.Header().Get("ETag") != "" {
+				t.Errorf("%s %s: got %d, ETag %q", method, path, w.Code, w.Header().Get("ETag"))
+			}
+		}
+	}
+
+	// Files aren't rewritten, so browsers can still revalidate them.
+	contentType = "image/webp"
+	for _, path := range []string{"thumbnail", "original", "video/playback"} {
+		w := request(http.MethodGet, "assets/"+testAsset+"/"+path)
+		if w.Code != http.StatusNotModified || w.Header().Get("ETag") != tag {
+			t.Errorf("%s: got %d, ETag %q", path, w.Code, w.Header().Get("ETag"))
+		}
+	}
+}
+
+// Other spellings of an API path that Immich accepts.
+func TestAPIPathSpellings(t *testing.T) {
+	up := newUpstream(t)
+	up.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"originalPath":"/srv/secret/a.jpg","email":"a@example.com"}`)
+	}
+	logOnly := newTestProxy(t, up, func(c *Config) { c.LogOnly = true })
+	enforce := newTestProxy(t, up, nil)
+	for _, path := range []string{
+		"/API/assets/" + testAsset,
+		"/Api/server/config",
+		"/api/assets/" + strings.Replace(testAsset, "-", "%2D", 1),
+	} {
+		w := do(logOnly, get(path+"?key="+testKey))
+		if b := w.Body.String(); w.Code != http.StatusOK || strings.Contains(b, "secret") || strings.Contains(b, "example.com") {
+			t.Errorf("log-only %s: got %d %s", path, w.Code, b)
+		}
+		if w := do(enforce, get(path+"?key="+testKey)); w.Code != http.StatusNotFound {
+			t.Errorf("enforce %s: got %d", path, w.Code)
+		}
+	}
+}
+
+func TestHexKeySpellingsShareCheck(t *testing.T) {
+	up := newUpstream(t)
+	p := newTestProxy(t, up, nil)
+	key := strings.Repeat("aBcDeF0123", 10)
+	for _, k := range []string{key, strings.ToLower(key), strings.ToUpper(key)} {
+		if w := do(p, get("/api/albums/"+testAlbum+"?key="+k)); w.Code != http.StatusOK {
+			t.Fatalf("got %d", w.Code)
+		}
+		if got := up.last(t).rawQuery; got != "key="+strings.ToLower(key) {
+			t.Errorf("forwarded %q", got)
+		}
+	}
+	if n := up.countPath("/api/shared-links/me"); n != 1 {
+		t.Errorf("%d share checks, want 1", n)
+	}
+	// Case matters in base64 keys.
+	if got := canonShareKey(testKey); got != testKey {
+		t.Errorf("base64 key changed to %q", got)
+	}
+}

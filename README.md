@@ -69,7 +69,9 @@ The proxy narrows what reaches Immich:
   `password` field is blanked as well: after a visitor logs in,
   `shared-links/me` returns the share's password in plain text, and only the
   owner's shared-link pages use it.
-  `Set-Cookie` is limited to `immich_shared_link_token`.
+  `Set-Cookie` is limited to `immich_shared_link_token`. Immich's `ETag` is
+  removed from these responses, because it is a hash of the original JSON and
+  would let anyone check guesses at the removed values.
 - **Web allowlist.** GET/HEAD only: `/share/<key>[/photos][/<assetId>]`,
   `/_app/*`, `/service-worker.js`, and single-segment root files with asset extensions (`png`,
   `ico`, `svg`, `json`, `css`, `txt`, `webmanifest`), which covers Immich's
@@ -225,6 +227,13 @@ Command-line flags:
 
 Share keys are shortened in logs (`key=AbCdEf...`), and slugs, share
 passwords, and stripped credentials are replaced with `<redacted>`.
+
+Anyone can cause log messages by sending requests the proxy refuses. So that
+they can't fill the disk, long URLs are cut short, and after 30 messages about
+refused requests from one client in a minute (3000 from all clients), the rest
+are logged only with `-v`. Messages about stripped credentials have a separate
+limit of the same size. `SHARE_GUARD_MODE=log` has no such limit. Rotate the
+log as well, as [`docker-compose.yml`](docker-compose.yml) does.
 
 Use the internal HTTP address of Immich as the upstream, not a URL that goes
 through another TLS proxy. Immich marks the share password cookie `Secure`

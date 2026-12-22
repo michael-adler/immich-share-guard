@@ -45,6 +45,7 @@ var (
 	// HLS segment file names. No leading dot, so no "..".
 	vSegment  = re(`^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$`)
 	vShareKey = re(`^` + shareKeyPat + `$`)
+	vHex      = re(`^[0-9a-fA-F]+$`)
 	vDateTime = re(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$`)
 	vSlug     = re(`^` + slugPat + `$`)
 	// Any single path segment. Used only for spec routes the proxy doesn't
@@ -121,6 +122,9 @@ type route struct {
 	pattern string // relative to /api/, e.g. "assets/{id}/thumbnail"
 	segs    []segment
 	access  access
+	// file marks routes that send files, whose ETags the client may use. On
+	// others the ETag is a hash of the unscrubbed JSON and must stay hidden.
+	file bool
 
 	// Every query parameter Immich documents for the route must be either
 	// allowed (query) or denied with a reason (deny). key and slug are
@@ -229,9 +233,9 @@ func buildRoutes(cfg Config) []*route {
 			required: []string{"albumId", "timeBucket"}},
 
 		{method: http.MethodGet, pattern: "assets/{id}"},
-		{method: http.MethodGet, pattern: "assets/{id}/thumbnail", query: thumb},
-		{method: http.MethodGet, pattern: "assets/{id}/original", query: media},
-		{method: http.MethodGet, pattern: "assets/{id}/video/playback", query: map[string]validator{"c": vCacheKey}},
+		{method: http.MethodGet, pattern: "assets/{id}/thumbnail", file: true, query: thumb},
+		{method: http.MethodGet, pattern: "assets/{id}/original", file: true, query: media},
+		{method: http.MethodGet, pattern: "assets/{id}/video/playback", file: true, query: map[string]validator{"c": vCacheKey}},
 		{method: http.MethodGet, pattern: "assets/{id}/video/stream/main.m3u8"},
 		{method: http.MethodGet, pattern: "assets/{id}/video/stream/{sessionId}/{variantIndex}/playlist.m3u8",
 			headers: map[string]validator{"X-Immich-Hls-Pos": vNumber}},
@@ -265,6 +269,15 @@ func matchRoute(routes []*route, method, rel string) *route {
 		}
 	}
 	return nil
+}
+
+// canonShareKey returns the one spelling used for a share key. Immich decodes a
+// key of 100 characters as hex, where the case doesn't matter.
+func canonShareKey(key string) string {
+	if len(key) == 100 && vHex(key) {
+		return strings.ToLower(key)
+	}
+	return key
 }
 
 // The part of a share page's path after the key or slug, from the SvelteKit
