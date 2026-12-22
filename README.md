@@ -80,13 +80,15 @@ The proxy narrows what reaches Immich:
 - **Rate limiting.** A client IP (IPv6: a /64) is blocked after
   `SHARE_GUARD_FAIL_LIMIT` failures (default 30): share checks Immich denies,
   upstream 400/401/403 on API routes, and Immich's 404 for an invalid key or
-  slug on a share page (`/share/<key>`, `/s/<slug>`). The first block lasts 10
+  slug on a share page (`/share/<key>`, `/s/<slug>`). An IPv6 /56 is also
+  blocked after 4 times as many failures in total, and a /48 after 16 times as
+  many, because one person can have a whole /48. The first block lasts 10
   minutes, and each further one twice as long, up to 160 minutes. Each 160
   minutes without a block undoes one doubling. Failures are forgiven steadily,
   at the limit per day, so guesses paced to stay under the limit are caught too.
   This slows guessing of keys, slugs, IDs, and share passwords: with the
   default, one IP gets at most about 390 guesses on the first day and 270 on
-  each later day.
+  each later day, and one IPv6 /48 at most 16 times as many.
 
   Requests the proxy refuses without asking Immich don't count. They test no
   key, slug, ID, or password, and ordinary visitors can cause many of them, for

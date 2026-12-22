@@ -45,11 +45,10 @@ var strippedHeaders = []string{
 var strippedQuery = []string{"apiKey", "sessionKey"}
 
 type reqInfo struct {
-	ip    string
-	api   bool
-	route *route // nil for web paths, or for unmatched API paths in log-only mode
-	// reserved is the number of places the request holds in the failure limit.
-	reserved int
+	ip       string
+	api      bool
+	route    *route // nil for web paths, or for unmatched API paths in log-only mode
+	reserved places // held in the failure limit
 	// guesses are the share cookie's tokens, if the request tests them. Each
 	// one counts as a failure if Immich denies the request.
 	guesses []guess
@@ -240,18 +239,18 @@ func (p *Proxy) reserve(info *reqInfo) bool {
 	if p.cfg.LogOnly {
 		return true
 	}
-	places, ok, block := p.limiter.reserve(info.ip, info.guesses, info.reserved)
+	places, ok, b := p.limiter.reserve(info.ip, info.guesses, info.reserved)
 	info.reserved = places
-	if block > 0 {
-		p.log.Warn("client blocked: too many share tokens in cookie", "ip", info.ip, "tokens", len(info.guesses), "for", block)
+	if b != nil {
+		p.log.Warn("client blocked: too many share tokens in cookie", "ip", info.ip, "network", b.network, "tokens", len(info.guesses), "for", b.length)
 	}
 	return ok
 }
 
 func (p *Proxy) release(info *reqInfo) {
-	if info.reserved > 0 {
+	if info.reserved != (places{}) {
 		p.limiter.release(info.ip, info.reserved)
-		info.reserved = 0
+		info.reserved = places{}
 	}
 }
 
@@ -261,8 +260,8 @@ func (p *Proxy) release(info *reqInfo) {
 // API change, or with a leftover Immich login cookie, which makes the share
 // page ask for the user's account.
 func (p *Proxy) fail(info *reqInfo) {
-	if block := p.limiter.fail(info.ip, info.guesses); block > 0 && !p.cfg.LogOnly {
-		p.log.Warn("client blocked: too many failures", "ip", info.ip, "for", block)
+	if b := p.limiter.fail(info.ip, info.guesses); b != nil && !p.cfg.LogOnly {
+		p.log.Warn("client blocked: too many failures", "ip", info.ip, "network", b.network, "for", b.length)
 	}
 }
 

@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"fmt"
 	"strconv"
 	"testing"
 	"time"
@@ -23,8 +24,8 @@ func newTestLimiter(limit int) (*failLimiter, *clock) {
 // length.
 func failUntilBlocked(l *failLimiter) (int, time.Duration) {
 	for n := 1; ; n++ {
-		if d := l.fail(testIP, nil); d > 0 {
-			return n, d
+		if b := l.fail(testIP, nil); b != nil {
+			return n, b.length
 		}
 	}
 }
@@ -75,7 +76,7 @@ func TestGuessesPerDay(t *testing.T) {
 			var perDay [days]int
 			total := 0
 			for ; c.t.Before(start.Add(days * failDay)); c.t = c.t.Add(gap) {
-				for !l.blocked(testIP) && l.room(l.entry(testIP)) > keep {
+				for !l.blocked(testIP) && l.room(l.entry(scope{testIP, limit})) > keep {
 					l.fail(testIP, nil)
 					perDay[int(c.t.Sub(start)/failDay)]++
 					total++
@@ -128,13 +129,13 @@ func TestOccasionalFailuresForgiven(t *testing.T) {
 	l, c := newTestLimiter(30)
 	for day := range 365 {
 		for range 25 {
-			if l.fail(testIP, nil) > 0 {
+			if l.fail(testIP, nil) != nil {
 				t.Fatalf("blocked on day %d", day)
 			}
 		}
 		c.t = c.t.Add(failDay)
 	}
-	l.entry("other")
+	l.entry(scope{"other", 30})
 	if len(l.entries) != 1 {
 		t.Errorf("%d entries, want the forgiven one removed", len(l.entries))
 	}
@@ -146,7 +147,7 @@ func TestBurstBlocksOnce(t *testing.T) {
 	l, c := newTestLimiter(5)
 	blocks := 0
 	for range 100 {
-		if l.fail(testIP, nil) > 0 {
+		if l.fail(testIP, nil) != nil {
 			blocks++
 		}
 	}
@@ -164,7 +165,113 @@ func TestLimitDisabled(t *testing.T) {
 	for range 100 {
 		l.fail(testIP, nil)
 	}
-	if _, ok, _ := l.reserve(testIP, nil, 0); !ok || l.blocked(testIP) {
+	if _, ok, _ := l.reserve(testIP, nil, places{}); !ok || l.blocked(testIP) {
 		t.Error("limit 0 should disable the limit")
+	}
+}
+
+// Moving to a new /64 for each few guesses doesn't avoid the limit.
+func TestIPv6LargerNetworks(t *testing.T) {
+	const limit = 30
+	for _, c := range []struct {
+		network, format string
+		want            int
+	}{
+		{"2001:db8:1:100::/56", "2001:db8:1:1%02x::1", 4 * limit},
+		{"2001:db8:1::/48", "2001:db8:1:%02x00::1", 16 * limit},
+	} {
+		for _, perAddress := range []int{1, limit - 1, limit} {
+			l, clk := newTestLimiter(limit)
+			total := 0
+			var last *block
+			for i := range 256 {
+				ip := fmt.Sprintf(c.format, i)
+				for range perAddress {
+					got, ok, _ := l.reserve(ip, nil, places{})
+					if !ok {
+						break
+					}
+					if b := l.fail(ip, nil); b != nil {
+						last = b
+					}
+					l.release(ip, got)
+					total++
+				}
+			}
+			// With one guess per /64, 256 of them are fewer than 16*limit.
+			if c.want > 256*perAddress {
+				continue
+			}
+			if total != c.want || last == nil || last.network != c.network || last.length != minBlock {
+				t.Errorf("%s, %d per address: %d guesses, block %v, want %d", c.network, perAddress, total, last, c.want)
+			}
+			if l.blocked("2001:db8:2::1") {
+				t.Error("another /48 is blocked")
+			}
+			clk.t = clk.t.Add(minBlock)
+			if l.blocked(fmt.Sprintf(c.format, 255)) {
+				t.Error("block didn't end")
+			}
+			if len(l.pending) != 0 {
+				t.Errorf("places not released: %v", l.pending)
+			}
+		}
+	}
+}
+
+// Concurrent guesses from many /64s are held to the larger network's limit too.
+func TestIPv6PendingLargerNetwork(t *testing.T) {
+	l, _ := newTestLimiter(5)
+	n := 0
+	for i := range 1000 {
+		if _, ok, _ := l.reserve(fmt.Sprintf("2001:db8:1:%x::1", i), nil, places{}); ok {
+			n++
+		}
+	}
+	// 1000 /64s are in four /56s, with 20 places each.
+	if n != 4*20 {
+		t.Errorf("%d pending guesses allowed, want 80", n)
+	}
+	if len(l.entries) != 0 {
+		t.Errorf("%d entries stored for requests that haven't failed", len(l.entries))
+	}
+}
+
+// Larger networks forget counted tokens sooner. That must not make a visitor's
+// already counted tokens cost more in the smaller one.
+func TestIPv6CountedTokens(t *testing.T) {
+	const ip = "2001:db8:1:2::1"
+	l, c := newTestLimiter(30)
+	guesses := make([]guess, 20)
+	for i := range guesses {
+		guesses[i][0] = byte(i + 1)
+	}
+	if b := l.fail(ip, guesses); b != nil {
+		t.Fatalf("blocked: %v", b)
+	}
+	c.t = c.t.Add(6 * time.Hour)
+	got, ok, b := l.reserve(ip, guesses, places{})
+	if want := (places{1, 20, 20}); !ok || b != nil || got != want {
+		t.Errorf("reserved %v, %v, block %v, want %v", got, ok, b, want)
+	}
+}
+
+// Cookies with too many tokens block their /64 without reaching Immich, but
+// still count for the larger networks, so they can't fill the table.
+func TestIPv6PackedCookies(t *testing.T) {
+	const limit = 5
+	l, _ := newTestLimiter(limit)
+	guesses := make([]guess, limit+1)
+	for i := range guesses {
+		guesses[i][0] = byte(i + 1)
+	}
+	for i := range 0x10000 {
+		l.reserve(fmt.Sprintf("2001:db8:1:%x::1", i), guesses, places{})
+	}
+	if !l.blocked("2001:db8:1:ffff::1") {
+		t.Error("the /48 isn't blocked")
+	}
+	if n := len(l.entries); n > 2*16*limit {
+		t.Errorf("%d entries", n)
 	}
 }

@@ -18,7 +18,11 @@
 // always counts at least once.
 //
 // IPv6 clients are counted per /64, the smallest block an ISP normally
-// assigns, so rotating addresses within it doesn't reset the count.
+// assigns, so rotating addresses within it doesn't reset the count. Many ISPs
+// and tunnel brokers assign a /56 or /48, which holds up to 65,536 of those, so
+// failures also count for these larger blocks, with higher limits. They are
+// higher because a /48 can also hold many unrelated customers, each with a /64,
+// as in mobile networks. A request is refused if any of its networks is blocked.
 //
 // A failure is only known once Immich has answered, so requests that test a
 // guess reserve places in the limit first. Otherwise a burst of concurrent
@@ -41,6 +45,25 @@ const (
 	maxFailEntries = 100_000
 )
 
+// v6Scopes are the prefix lengths counted for an IPv6 client, and how many
+// times the limit each one gets.
+var v6Scopes = [...]struct{ bits, factor int }{{64, 1}, {56, 4}, {48, 16}}
+
+// A scope is a network whose failures are counted together.
+type scope struct {
+	key   string
+	limit int
+}
+
+// places are the places a request holds in the limit of each of its scopes.
+type places [len(v6Scopes)]int
+
+// A block is reported when a network is blocked.
+type block struct {
+	network string
+	length  time.Duration
+}
+
 // guess is the hash of a share token.
 type guess [32]byte
 
@@ -56,8 +79,9 @@ type failLimiter struct {
 }
 
 type failEntry struct {
+	limit int
 	// clearAt is when all failures will have been forgiven. Each failure
-	// moves it forward by failLimiter.perFailure.
+	// moves it forward by perFailure.
 	clearAt time.Time
 	counted map[guess]bool // tokens already counted
 	// blockedUntil is the end of the latest block, and nextBlock the length
@@ -74,16 +98,41 @@ func newFailLimiter(limit int) *failLimiter {
 func (l *failLimiter) enabled() bool { return l.limit > 0 }
 
 // perFailure is the time it takes for one failure to be forgiven.
-func (l *failLimiter) perFailure() time.Duration { return failDay / time.Duration(l.limit) }
+func (e *failEntry) perFailure() time.Duration { return max(failDay/time.Duration(e.limit), 1) }
 
 // limitKey returns the counting key for a client IP: the address itself
 // for IPv4, its /64 prefix for IPv6.
 func limitKey(ip string) string {
-	parsed := net.ParseIP(ip)
-	if parsed == nil || parsed.To4() != nil {
-		return ip
+	if v6 := parseIPv6(ip); v6 != nil {
+		return v6Prefix(v6, v6Scopes[0].bits)
 	}
-	return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	return ip
+}
+
+// parseIPv6 returns nil if ip isn't an IPv6 address.
+func parseIPv6(ip string) net.IP {
+	parsed := net.ParseIP(ip)
+	if parsed.To4() != nil {
+		return nil
+	}
+	return parsed
+}
+
+func v6Prefix(ip net.IP, bits int) string {
+	return (&net.IPNet{IP: ip.Mask(net.CIDRMask(bits, 128)), Mask: net.CIDRMask(bits, 128)}).String()
+}
+
+// scopes returns the networks that ip's failures count for, smallest first.
+func (l *failLimiter) scopes(ip string) []scope {
+	v6 := parseIPv6(ip)
+	if v6 == nil {
+		return []scope{{ip, l.limit}}
+	}
+	var out []scope
+	for _, s := range v6Scopes {
+		out = append(out, scope{v6Prefix(v6, s.bits), s.factor * l.limit})
+	}
+	return out
 }
 
 func (l *failLimiter) blocked(ip string) bool {
@@ -92,8 +141,12 @@ func (l *failLimiter) blocked(ip string) bool {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	e := l.entries[limitKey(ip)]
-	return e != nil && e.blocked(l.now())
+	for _, s := range l.scopes(ip) {
+		if e := l.entries[s.key]; e != nil && e.blocked(l.now()) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *failEntry) blocked(now time.Time) bool { return now.Before(e.blockedUntil) }
@@ -122,9 +175,24 @@ func (e *failEntry) expired(now time.Time) bool {
 	return !e.blocked(now) && !now.Before(e.clearAt) && e.blockLength(now) == minBlock
 }
 
-// entry returns the state for a limitKey, creating it if needed. It must be
-// called with l.mu held.
-func (l *failLimiter) entry(key string) *failEntry {
+// peek returns the state for a scope. If there is none, it returns a new one
+// without storing it. It must be called with l.mu held.
+func (l *failLimiter) peek(s scope) *failEntry {
+	now := l.now()
+	e := l.entries[s.key]
+	if e == nil {
+		return &failEntry{limit: s.limit, clearAt: now}
+	}
+	if !now.Before(e.clearAt) {
+		e.clearAt, e.counted = now, nil
+	}
+	return e
+}
+
+// entry is like peek, but stores a new state. It is only for failures.
+// Otherwise requests that never fail could push out the entries of blocked
+// networks (see maxFailEntries).
+func (l *failLimiter) entry(s scope) *failEntry {
 	now := l.now()
 	if now.Sub(l.lastSweep) >= failSweep {
 		for k, e := range l.entries {
@@ -134,19 +202,15 @@ func (l *failLimiter) entry(key string) *failEntry {
 		}
 		l.lastSweep = now
 	}
-	e := l.entries[key]
-	if e == nil {
+	e := l.peek(s)
+	if l.entries[s.key] == nil {
 		if len(l.entries) >= maxFailEntries {
 			for k := range l.entries { // any one
 				delete(l.entries, k)
 				break
 			}
 		}
-		e = &failEntry{clearAt: now}
-		l.entries[key] = e
-	}
-	if !now.Before(e.clearAt) {
-		e.clearAt, e.counted = now, nil
+		l.entries[s.key] = e
 	}
 	return e
 }
@@ -155,9 +219,9 @@ func (l *failLimiter) entry(key string) *failEntry {
 // entry that isn't blocked.
 func (l *failLimiter) room(e *failEntry) int {
 	// A partly forgiven failure still counts as one.
-	per := l.perFailure()
+	per := e.perFailure()
 	used := (e.clearAt.Sub(l.now()) + per - 1) / per
-	return l.limit - int(used)
+	return e.limit - int(used)
 }
 
 // cost returns how many failures a denied request with these guesses adds.
@@ -172,72 +236,100 @@ func (e *failEntry) cost(guesses []guess) int {
 }
 
 // reserve takes places for a request that may fail, one for each failure it
-// would add. held is the number it already has, and the returned number is
+// would add. held are those it already has, and the returned places are
 // what it has afterwards, which the caller must release after any failure has
-// been counted. ok is false if the request must not be forwarded.
+// been counted. ok is false if the request must not be forwarded. The number
+// can differ between scopes, because larger ones forgive failures, and so
+// forget counted tokens, sooner.
 //
 // If the request has more guesses than the IP has failures left, even with
-// nothing pending, the IP is blocked, and the block's length is returned.
+// nothing pending, the IP is blocked, and the block is returned.
 // Otherwise a visitor with that many shares unlocked would be refused until
 // enough failures are forgiven, which can take longer than a block.
-func (l *failLimiter) reserve(ip string, guesses []guess, held int) (places int, ok bool, block time.Duration) {
+func (l *failLimiter) reserve(ip string, guesses []guess, held places) (got places, ok bool, blocked *block) {
 	if !l.enabled() {
-		return held, true, 0
+		return held, true, nil
 	}
-	key := limitKey(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	e, now := l.entry(key), l.now()
-	if e.blocked(now) {
-		return held, false, 0
+	scopes, now := l.scopes(ip), l.now()
+	for _, s := range scopes {
+		if l.peek(s).blocked(now) {
+			return held, false, nil
+		}
 	}
-	n, room := e.cost(guesses), l.room(e)
-	if n > room {
-		return held, false, e.block(now)
+	want, crowded := held, false
+	for i, s := range scopes {
+		e := l.peek(s)
+		n, room := e.cost(guesses), l.room(e)
+		if n > room {
+			blocked = &block{s.key, l.entry(s).block(now)}
+			// Counts for the larger networks, or one client could fill the
+			// table with blocked /64s (see maxFailEntries).
+			if b := l.count(scopes[i+1:], nil); b != nil {
+				blocked = b
+			}
+			return held, false, blocked
+		}
+		if n > held[i] {
+			want[i] = n
+			crowded = crowded || l.pending[s.key]-held[i]+n > room
+		}
 	}
-	if n <= held {
-		return held, true, 0
+	if crowded {
+		return held, false, nil
 	}
-	if l.pending[key]-held+n > room {
-		return held, false, 0
+	for i, s := range scopes {
+		l.pending[s.key] += want[i] - held[i]
 	}
-	l.pending[key] += n - held
-	return n, true, 0
+	return want, true, nil
 }
 
-func (l *failLimiter) release(ip string, places int) {
-	key := limitKey(ip)
+func (l *failLimiter) release(ip string, held places) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.pending[key] -= places; l.pending[key] <= 0 {
-		delete(l.pending, key)
+	for i, s := range l.scopes(ip) {
+		if l.pending[s.key] -= held[i]; l.pending[s.key] <= 0 {
+			delete(l.pending, s.key)
+		}
 	}
 }
 
-// fail counts a failed request that tested guesses. If that blocks the IP, it
-// returns the block's length, and otherwise 0. Requests that were already
-// running when the IP was blocked don't count, or one burst of failures could
-// cause several blocks.
-func (l *failLimiter) fail(ip string, guesses []guess) time.Duration {
+// fail counts a failed request that tested guesses. If that blocks a network,
+// it returns the block, the largest one if there are several, and otherwise
+// nil. Requests that were already running when a network was blocked don't
+// count for it, or one burst of failures could cause several blocks.
+func (l *failLimiter) fail(ip string, guesses []guess) *block {
 	if !l.enabled() {
-		return 0
+		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	e, now := l.entry(limitKey(ip)), l.now()
-	if e.blocked(now) {
-		return 0
+	return l.count(l.scopes(ip), guesses)
+}
+
+// count adds a failure to each scope, as described at fail. It must be called
+// with l.mu held.
+func (l *failLimiter) count(scopes []scope, guesses []guess) *block {
+	var blocked *block
+	now := l.now()
+	for _, s := range scopes {
+		e := l.entry(s)
+		if e.blocked(now) {
+			continue
+		}
+		n := e.cost(guesses)
+		if n >= l.room(e) {
+			blocked = &block{s.key, e.block(now)}
+			continue
+		}
+		e.clearAt = e.clearAt.Add(time.Duration(n) * e.perFailure())
+		if e.counted == nil {
+			e.counted = map[guess]bool{}
+		}
+		for _, g := range guesses {
+			e.counted[g] = true
+		}
 	}
-	n := e.cost(guesses)
-	if n >= l.room(e) {
-		return e.block(now)
-	}
-	e.clearAt = e.clearAt.Add(time.Duration(n) * l.perFailure())
-	if e.counted == nil {
-		e.counted = map[guess]bool{}
-	}
-	for _, g := range guesses {
-		e.counted[g] = true
-	}
-	return 0
+	return blocked
 }
