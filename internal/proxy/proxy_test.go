@@ -1376,3 +1376,71 @@ func TestHexKeySpellingsShareCheck(t *testing.T) {
 		t.Errorf("base64 key changed to %q", got)
 	}
 }
+
+// Another site's page must not be able to use up its visitors' failure limit.
+func TestCrossSiteRefused(t *testing.T) {
+	const badKey = "AAAAAAAAAAAAAAAAAAAA"
+	up := newUpstream(t)
+	up.respond = func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.String(), badKey) {
+			w.WriteHeader(map[bool]int{true: 401, false: 404}[strings.HasPrefix(r.URL.Path, "/api/")])
+		}
+	}
+	p := newTestProxy(t, up, func(c *Config) { c.AllowSlugs = true })
+	request := func(method, target, site, dest, purpose string) int {
+		r := get(target)
+		r.Method = method
+		for name, v := range map[string]string{"Sec-Fetch-Site": site, "Sec-Fetch-Dest": dest, "Sec-Purpose": purpose} {
+			if v != "" {
+				r.Header.Set(name, v)
+			}
+		}
+		return do(p, r).Code
+	}
+
+	for range p.cfg.FailLimit {
+		for _, target := range []string{
+			"/share/" + badKey, "/s/" + badKey,
+			"/api/shared-links/me?key=" + badKey,
+			"/api/assets/" + testAsset + "/thumbnail?key=" + badKey,
+		} {
+			for _, how := range [][3]string{
+				{"GET", "image", ""}, {"GET", "iframe", ""}, {"GET", "empty", ""}, {"GET", "", ""},
+				{"GET", "document", "prefetch"}, {"GET", "document", "prefetch;prerender"},
+				{"POST", "document", ""},
+			} {
+				if got := request(how[0], target, "cross-site", how[1], how[2]); got != http.StatusForbidden {
+					t.Fatalf("%v %s: got %d, want 403", how, target, got)
+				}
+			}
+		}
+	}
+	if n := up.count(); n != 0 {
+		t.Errorf("%d requests forwarded", n)
+	}
+
+	// The visitor isn't blocked, and links and the share page itself work.
+	page, thumb := "/share/"+testKey, "/api/assets/"+testAsset+"/thumbnail?key="+testKey
+	for _, c := range [][4]string{
+		{page, "cross-site", "document", ""}, // a link on another site
+		{thumb, "cross-site", "document", ""},
+		{page, "none", "document", ""}, // typed, or opened from an app
+		{page, "none", "document", "prefetch"},
+		{thumb, "same-origin", "image", ""},
+		{thumb, "same-site", "image", ""},
+		{thumb, "", "", ""},
+		{"/favicon.ico", "cross-site", "image", ""}, // can't fail
+	} {
+		if got := request("GET", c[0], c[1], c[2], c[3]); got != http.StatusOK {
+			t.Errorf("%v: got %d, want 200", c, got)
+		}
+	}
+
+	// Opened links still count, so the header is no way around the limit.
+	for range p.cfg.FailLimit {
+		request("GET", "/share/"+badKey, "cross-site", "document", "")
+	}
+	if got := request("GET", page, "none", "document", ""); got != http.StatusTooManyRequests {
+		t.Errorf("after bad links: got %d, want 429", got)
+	}
+}

@@ -285,10 +285,30 @@ func (p *Proxy) check(r *http.Request, info *reqInfo) verdict {
 	if err != nil {
 		return reject(http.StatusBadRequest, "malformed query string")
 	}
+	if (info.api || isShareEntry(r.URL)) && crossSite(r) {
+		return reject(http.StatusForbidden, "request from another site")
+	}
 	if info.api {
 		return p.checkAPI(r, info, q)
 	}
 	return p.checkWeb(r)
+}
+
+// crossSite reports whether a browser sent the request for another site's page,
+// other than by opening a link. Such a page could otherwise load URLs with bad
+// share keys, as hidden images for example, until its visitor's IP is blocked.
+// Those requests must be refused, not just left uncounted, because a client
+// that isn't a browser can send any header, and would get unlimited guesses.
+func crossSite(r *http.Request) bool {
+	if r.Header.Get("Sec-Fetch-Site") != "cross-site" {
+		return false // also browsers without these headers, and other clients
+	}
+	link := (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		r.Header.Get("Sec-Fetch-Dest") == "document" && // not a frame
+		// A page can prefetch many links without a click. If that fails, the
+		// browser loads the link normally once it is clicked.
+		r.Header.Get("Sec-Purpose") == ""
+	return !link
 }
 
 func (p *Proxy) checkWeb(r *http.Request) verdict {

@@ -97,6 +97,12 @@ The proxy narrows what reaches Immich:
   limit. Counts and blocks are kept in memory, so a restart clears them. Blocks
   are logged at WARN as `client blocked`.
 
+  Requests that a browser marks as coming from another site's page
+  (`Sec-Fetch-Site: cross-site`) are refused on API routes and share pages,
+  unless the visitor opened a link. Otherwise any web page could get its
+  visitors blocked by loading bad share URLs as hidden images. As a result,
+  other sites can't embed shared photos or share pages.
+
   The share cookie can hold many tokens, one for each password share a visitor
   has unlocked, and Immich accepts any match. Each token in a denied cookie
   therefore counts as a failure, though not again each time it is sent. A
