@@ -122,6 +122,10 @@ func New(cfg Config, log *slog.Logger) *Proxy {
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	iw := &idleWriter{ResponseWriter: w, limit: p.timeouts.write}
+	defer iw.extend() // for what the server still has to send
+	w = iw
+
 	info := &reqInfo{ip: p.clientIP(r)}
 
 	if p.limiter.blocked(info.ip) {
@@ -663,23 +667,23 @@ func (p *Proxy) modifyResponse(resp *http.Response) error {
 	if ce := resp.Header.Get("Content-Encoding"); ce != "" && ce != "identity" {
 		return fmt.Errorf("unexpected content encoding %q on JSON response", ce)
 	}
-	raw, tooLarge, err := readLimited(resp.Body, p.cfg.MaxScrubBody)
-	resp.Body.Close()
-	if err != nil {
-		return err
+	if resp.ContentLength > p.cfg.MaxScrubBody {
+		return errScrubTooLarge
 	}
-	if tooLarge {
-		return errors.New("JSON response too large to scrub")
+	body := newScrubReader(resp.Body, p.cfg.MaxScrubBody)
+	body.fill(scrubHead)
+	switch body.err {
+	case nil: // a long response, scrubbed while it is sent
+		resp.Header.Del("Content-Length")
+		resp.ContentLength = -1
+	case io.EOF:
+		n := body.out.Len()
+		resp.Header.Set("Content-Length", strconv.Itoa(n))
+		resp.ContentLength = int64(n)
+	default:
+		return fmt.Errorf("scrubbing JSON response: %w", body.err)
 	}
-	out := raw
-	if len(bytes.TrimSpace(raw)) > 0 {
-		if out, err = scrubJSON(raw); err != nil {
-			return fmt.Errorf("scrubbing JSON response: %w", err)
-		}
-	}
-	resp.Body = io.NopCloser(bytes.NewReader(out))
-	resp.ContentLength = int64(len(out))
-	resp.Header.Set("Content-Length", strconv.Itoa(len(out)))
+	resp.Body = readCloser{body, resp.Body}
 	return nil
 }
 

@@ -67,16 +67,16 @@ func TestStalledBodies(t *testing.T) {
 		want                          int
 	}{
 		// With a denied share, the body isn't waited for at all.
-		{"denied download", "/api/download/info", typeJSON, `{"assetIds":[`, 1000, true, timeouts{long, short}, 401},
-		{"denied upload", "/api/assets", multi, "--" + testBoundary, 1000, true, timeouts{long, short}, 401},
-		{"download", "/api/download/info", typeJSON, `{"assetIds":[`, 1000, false, timeouts{short, short}, 408},
-		{"login", "/api/shared-links/login", typeJSON, `{"password":`, 1000, false, timeouts{short, short}, 408},
-		{"upload fields", "/api/assets", multi, "--" + testBoundary, 1000, false, timeouts{short, short}, 408},
-		{"upload file", "/api/assets", multi, uploadStart(), 100_000, false, timeouts{short, short}, 408},
+		{"denied download", "/api/download/info", typeJSON, `{"assetIds":[`, 1000, true, timeouts{idle: long, refuse: short}, 401},
+		{"denied upload", "/api/assets", multi, "--" + testBoundary, 1000, true, timeouts{idle: long, refuse: short}, 401},
+		{"download", "/api/download/info", typeJSON, `{"assetIds":[`, 1000, false, timeouts{idle: short, refuse: short}, 408},
+		{"login", "/api/shared-links/login", typeJSON, `{"password":`, 1000, false, timeouts{idle: short, refuse: short}, 408},
+		{"upload fields", "/api/assets", multi, "--" + testBoundary, 1000, false, timeouts{idle: short, refuse: short}, 408},
+		{"upload file", "/api/assets", multi, uploadStart(), 100_000, false, timeouts{idle: short, refuse: short}, 408},
 		// Rejected while being forwarded, with more left than the server would
 		// read to reuse the connection.
 		{"upload bad field", "/api/assets", multi, uploadStart() + "\r\n--" + testBoundary +
-			"\r\nContent-Disposition: form-data; name=\"bogus\"\r\n\r\nx", 1_000_000, false, timeouts{short, short}, 400},
+			"\r\nContent-Disposition: form-data; name=\"bogus\"\r\n\r\nx", 1_000_000, false, timeouts{idle: short, refuse: short}, 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -112,7 +112,7 @@ func TestBodyDeadlineCleared(t *testing.T) {
 				}
 			}
 			p := newTestProxy(t, up, func(c *Config) { c.AllowUpload = true })
-			p.timeouts = timeouts{200 * time.Millisecond, 200 * time.Millisecond}
+			p.timeouts = timeouts{idle: 200 * time.Millisecond, refuse: 200 * time.Millisecond}
 			srv := httptest.NewServer(p)
 			defer srv.Close()
 			for range 2 { // the second reuses the connection
@@ -190,5 +190,61 @@ func TestLoginBodyLimit(t *testing.T) {
 	}
 	if got := login(strings.Repeat("a", maxLoginBody)); got != 413 {
 		t.Errorf("large body: status %d, want 413", got)
+	}
+}
+
+// A client that stops reading is disconnected, but a pause by Immich that is
+// longer than the limit is not held against the client.
+func TestStalledReader(t *testing.T) {
+	const limit = 200 * time.Millisecond
+	canceled := make(chan struct{})
+	up := newUpstream(t)
+	up.respond = func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/thumbnail") {
+			for range 2 {
+				_, _ = io.WriteString(w, "part")
+				_ = http.NewResponseController(w).Flush()
+				time.Sleep(2 * limit)
+			}
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/original") {
+			defer close(canceled)
+			chunk := make([]byte, 1<<20)
+			for {
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+			}
+		}
+	}
+	p := newTestProxy(t, up, nil)
+	p.timeouts.write = limit
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+
+	target := srv.URL + "/api/assets/" + testAsset
+	for range 2 { // the second time on the same connection
+		resp, err := http.Get(target + "/thumbnail?key=" + testKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || string(b) != "partpart" {
+			t.Errorf("slow response: got %q, %v", b, err)
+		}
+	}
+
+	resp, err := http.Get(target + "/original?key=" + testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	select {
+	case <-canceled:
+	case <-time.After(10 * time.Second):
+		t.Error("a client that doesn't read is still served")
+		resp.Body.Close()
 	}
 }

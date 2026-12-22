@@ -1,7 +1,7 @@
-// Time limits for reading request bodies. The server has no overall read
-// timeout, because uploads can take a long time. Without these limits, a
-// client that stops sending would keep its connection, and whatever has been
-// buffered from it, forever.
+// Time limits for reading request bodies and writing responses. The server has
+// no overall timeouts, because uploads and downloads can take a long time.
+// Without these limits, a client that stops sending or receiving would keep its
+// connection, the one to Immich, and whatever has been buffered, forever.
 
 package proxy
 
@@ -15,13 +15,14 @@ import (
 	"time"
 )
 
-// timeouts are the limits for request bodies. Tests shorten them.
+// timeouts are the limits. Tests shorten them.
 type timeouts struct {
 	idle   time.Duration // waiting for more of a body
 	refuse time.Duration // what the server may spend on the rest of a refused body
+	write  time.Duration // waiting for the client to take one write of a response
 }
 
-var defaultTimeouts = timeouts{idle: time.Minute, refuse: 5 * time.Second}
+var defaultTimeouts = timeouts{idle: time.Minute, refuse: 5 * time.Second, write: 5 * time.Minute}
 
 // setReadDeadline limits reads from the client to d from now, or removes the
 // limit if d is 0. The only error is that w doesn't support deadlines, which
@@ -76,3 +77,35 @@ func (b *idleBody) Close() error {
 	b.mu.Unlock()
 	return b.ReadCloser.Close()
 }
+
+// idleWriter fails a response if the client stops taking it. There is no limit
+// on the total, or on the time spent waiting for Immich between writes.
+type idleWriter struct {
+	http.ResponseWriter
+	limit time.Duration
+}
+
+// extend restarts the time limit. The error is ignored as in setReadDeadline.
+func (w *idleWriter) extend() {
+	if w.limit > 0 {
+		_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(w.limit))
+	}
+}
+
+func (w *idleWriter) WriteHeader(status int) {
+	w.extend() // an informational response is sent at once
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *idleWriter) Write(p []byte) (int, error) {
+	w.extend()
+	return w.ResponseWriter.Write(p)
+}
+
+// FlushError and Unwrap are used by http.ResponseController.
+func (w *idleWriter) FlushError() error {
+	w.extend()
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *idleWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }

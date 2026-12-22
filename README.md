@@ -52,7 +52,8 @@ The proxy narrows what reaches Immich:
   `shared-links/login`) are parsed with exact field names, and re-encoded, so
   Immich only parses input the proxy produced. A body is read only after the
   share check has passed, except for the small login body, and a client that
-  sends nothing for a minute in the middle of one is disconnected.
+  sends nothing for a minute in the middle of one is disconnected. So is one
+  that stops receiving a response for 5 minutes.
 - **Uploads checked.** With `SHARE_GUARD_ALLOW_UPLOAD`, only the form fields
   the share page sends are accepted. A sidecar file, visibility, custom
   metadata, or the `x-immich-checksum` header is refused. Files over
@@ -71,7 +72,8 @@ The proxy narrows what reaches Immich:
   owner's shared-link pages use it.
   `Set-Cookie` is limited to `immich_shared_link_token`. Immich's `ETag` is
   removed from these responses, because it is a hash of the original JSON and
-  would let anyone check guesses at the removed values.
+  would let anyone check guesses at the removed values. Responses are
+  rewritten as they pass through, so large ones don't take much memory.
 - **Web allowlist.** GET/HEAD only: `/share/<key>[/photos][/<assetId>]`,
   `/_app/*`, `/service-worker.js`, and single-segment root files with asset extensions (`png`,
   `ico`, `svg`, `json`, `css`, `txt`, `webmanifest`), which covers Immich's
