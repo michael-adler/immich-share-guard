@@ -816,13 +816,24 @@ func TestUploadCutOff(t *testing.T) {
 	}
 }
 
-func TestUploadNoLimitByDefault(t *testing.T) {
+func TestUploadDefaultLimit(t *testing.T) {
 	up := newUpstream(t)
-	p := newTestProxy(t, up, func(c *Config) { c.AllowUpload = true })
-	r := uploadRequest(t, uploadForm("data"))
-	r.ContentLength = 1 << 50
-	if w := do(p, r); w.Code != 200 {
-		t.Errorf("got %d %s", w.Code, w.Body)
+	for _, c := range []struct {
+		name   string
+		mutate func(*Config)
+		length int64
+		want   int
+	}{
+		{"below the default", func(c *Config) {}, 9 << 30, 200},
+		{"above the default", func(c *Config) {}, 11 << 30, 413},
+		{"no limit", func(c *Config) { c.MaxUpload = 0 }, 1 << 50, 200},
+	} {
+		p := newTestProxy(t, up, func(cfg *Config) { cfg.AllowUpload = true; c.mutate(cfg) })
+		r := uploadRequest(t, uploadForm("data"))
+		r.ContentLength = c.length
+		if w := do(p, r); w.Code != c.want {
+			t.Errorf("%s: got %d, want %d", c.name, w.Code, c.want)
+		}
 	}
 }
 

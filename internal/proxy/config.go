@@ -36,6 +36,7 @@ func DefaultConfig() Config {
 		ShareCheckTTL: time.Minute,
 		MaxBody:       8 << 20,
 		MaxScrubBody:  64 << 20,
+		MaxUpload:     10 << 30,
 		SpecInterval:  15 * time.Minute,
 	}
 }
