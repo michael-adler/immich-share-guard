@@ -35,13 +35,7 @@ func scrubJSON(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	scrubValue(v)
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+	return encodeJSON(v)
 }
 
 func scrubValue(v any) {

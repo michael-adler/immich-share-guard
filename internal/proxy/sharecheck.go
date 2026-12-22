@@ -17,7 +17,6 @@
 package proxy
 
 import (
-	"context"
 	"crypto/sha256"
 	"errors"
 	"io"
@@ -46,29 +45,25 @@ type shareChecker struct {
 	inflight map[[32]byte]*checkCall
 }
 
+// checkResult is a cached outcome: nil or errShareDenied.
 type checkResult struct {
-	ok      bool
+	err     error
 	expires time.Time
 }
 
 type checkCall struct {
 	done chan struct{}
-	ok   bool
-	err  error
+	err  error // valid once done is closed
 }
 
 const maxCheckCache = 10_000
 
 func newShareChecker(upstream *url.URL, transport http.RoundTripper, ttl time.Duration) *shareChecker {
-	neg := ttl
-	if neg > 10*time.Second {
-		neg = 10 * time.Second
-	}
 	return &shareChecker{
 		upstream: upstream,
 		client:   &http.Client{Transport: transport, Timeout: 15 * time.Second},
 		ttl:      ttl,
-		negTTL:   neg,
+		negTTL:   min(ttl, 10*time.Second),
 		now:      time.Now,
 		cache:    map[[32]byte]checkResult{},
 		inflight: map[[32]byte]*checkCall{},
@@ -95,15 +90,12 @@ func (c *shareChecker) lookup(param, value, cookie, clientIP string, reserve fun
 	c.mu.Lock()
 	if r, ok := c.cache[id]; ok && c.now().Before(r.expires) {
 		c.mu.Unlock()
-		if r.ok {
-			return nil
-		}
-		return errShareDenied
+		return r.err
 	}
 	if call, ok := c.inflight[id]; ok {
 		c.mu.Unlock()
 		<-call.done
-		return result(call)
+		return call.err
 	}
 	if !reserve(cookie) {
 		c.mu.Unlock()
@@ -113,30 +105,21 @@ func (c *shareChecker) lookup(param, value, cookie, clientIP string, reserve fun
 	c.inflight[id] = call
 	c.mu.Unlock()
 
-	call.ok, call.err = c.ask(param, value, cookie, clientIP)
+	call.err = c.ask(param, value, cookie, clientIP)
 
 	c.mu.Lock()
 	delete(c.inflight, id)
-	if call.err == nil && c.ttl > 0 {
-		c.store(id, call.ok)
+	// Other errors aren't an answer from Immich, so they are never cached.
+	if c.ttl > 0 && (call.err == nil || errors.Is(call.err, errShareDenied)) {
+		c.store(id, call.err)
 	}
 	c.mu.Unlock()
 	close(call.done)
-	return result(call)
+	return call.err
 }
 
-func result(call *checkCall) error {
-	if call.err != nil {
-		return call.err
-	}
-	if !call.ok {
-		return errShareDenied
-	}
-	return nil
-}
-
-// store must be called with c.mu held.
-func (c *shareChecker) store(id [32]byte, ok bool) {
+// store caches err, which is nil or errShareDenied. It must be called with c.mu held.
+func (c *shareChecker) store(id [32]byte, err error) {
 	now := c.now()
 	if len(c.cache) >= maxCheckCache {
 		for k, r := range c.cache {
@@ -149,21 +132,21 @@ func (c *shareChecker) store(id [32]byte, ok bool) {
 		}
 	}
 	ttl := c.ttl
-	if !ok {
+	if err != nil {
 		ttl = c.negTTL
 	}
-	c.cache[id] = checkResult{ok: ok, expires: now.Add(ttl)}
+	c.cache[id] = checkResult{err: err, expires: now.Add(ttl)}
 }
 
-func (c *shareChecker) ask(param, value, cookie, clientIP string) (bool, error) {
+// ask sends one check to Immich. It returns nil if access is granted,
+// errShareDenied if Immich refuses it, or another error if there is no answer.
+func (c *shareChecker) ask(param, value, cookie, clientIP string) error {
 	u := *c.upstream
 	u.Path = "/api/shared-links/me"
 	u.RawQuery = url.Values{param: {value}}.Encode()
-	ctx, cancel := context.WithTimeout(context.Background(), c.client.Timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if cookie != "" {
 		req.Header.Set("Cookie", cookie)
@@ -177,17 +160,17 @@ func (c *shareChecker) ask(param, value, cookie, clientIP string) (bool, error) 
 		if errors.As(err, &ue) {
 			err = ue.Err
 		}
-		return false, errors.New("share check: " + err.Error())
+		return errors.New("share check: " + err.Error())
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	switch resp.StatusCode {
 	case http.StatusOK:
-		return true, nil
+		return nil
 	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
-		return false, nil
+		return errShareDenied
 	}
-	return false, errors.New("share check: upstream status " + resp.Status)
+	return errors.New("share check: upstream status " + resp.Status)
 }
 
 // Base64 tokens separated by commas.

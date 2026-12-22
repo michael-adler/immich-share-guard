@@ -63,14 +63,8 @@ func (p *Proxy) canonUpload(r *http.Request) verdict {
 	if err != nil || mt != "multipart/form-data" {
 		return reject(http.StatusUnsupportedMediaType, "content type must be multipart/form-data")
 	}
-	if r.Header.Get("Content-Encoding") != "" {
-		return reject(http.StatusUnsupportedMediaType, "encoded request body")
-	}
 	if p.cfg.MaxUpload > 0 && r.ContentLength-maxUploadFields > p.cfg.MaxUpload {
 		return reject(http.StatusRequestEntityTooLarge, errUploadTooLarge.Error())
-	}
-	if r.Body == nil {
-		r.Body = http.NoBody
 	}
 
 	orig := r.Body
@@ -78,17 +72,13 @@ func (p *Proxy) canonUpload(r *http.Request) verdict {
 	body, contentType, err := p.uploadBody(multipart.NewReader(head, params["boundary"]))
 	head.recording = false
 	if p.cfg.LogOnly {
-		r.Body = readCloser{io.MultiReader(bytes.NewReader(head.buf.Bytes()), orig), orig}
+		r.Body = unread(head.buf.Bytes(), orig)
 	}
 	if err != nil {
 		return rejectBody("upload", err)
 	}
 	if !p.cfg.LogOnly {
-		r.Body = readCloser{body, orig}
-		r.ContentLength = -1
-		r.TransferEncoding = nil
-		r.Header.Del("Content-Length")
-		r.Header.Set("Content-Type", contentType)
+		setBody(r, readCloser{body, orig}, -1, contentType)
 	}
 	return allow
 }

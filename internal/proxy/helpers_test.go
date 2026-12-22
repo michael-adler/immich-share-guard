@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"bytes"
 	"io"
 	"log/slog"
 	"net/http"
@@ -80,11 +81,37 @@ func testConfig(t *testing.T, up *upstream) Config {
 
 func newTestProxy(t *testing.T, up *upstream, mutate func(*Config)) *Proxy {
 	t.Helper()
+	p, _ := newLoggedProxy(t, up, mutate)
+	return p
+}
+
+// syncBuffer is a log buffer that can be read while the proxy writes to it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// newLoggedProxy also returns the proxy's log, which includes debug messages.
+func newLoggedProxy(t *testing.T, up *upstream, mutate func(*Config)) (*Proxy, *syncBuffer) {
+	t.Helper()
 	cfg := testConfig(t, up)
 	if mutate != nil {
 		mutate(&cfg)
 	}
-	return New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	buf := &syncBuffer{}
+	return New(cfg, slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))), buf
 }
 
 func do(p *Proxy, r *http.Request) *httptest.ResponseRecorder {

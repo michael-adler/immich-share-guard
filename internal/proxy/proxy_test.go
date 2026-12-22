@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -175,10 +174,8 @@ func TestShareCheckUpstreamError(t *testing.T) {
 // reason, which a *url.Error would.
 func TestShareCheckErrorRedacted(t *testing.T) {
 	up := newUpstream(t)
-	var buf bytes.Buffer
-	cfg := testConfig(t, up)
+	p, buf := newLoggedProxy(t, up, nil)
 	up.Close()
-	p := New(cfg, slog.New(slog.NewTextHandler(&buf, nil)))
 	if w := do(p, get("/api/assets/"+testAsset+"?key="+testKey)); w.Code != http.StatusBadGateway {
 		t.Fatalf("got %d, want 502", w.Code)
 	}
@@ -758,10 +755,7 @@ func TestUploadDrift(t *testing.T) {
 		{"sidecar after the file", append(uploadForm("data"), formPart{"sidecarData", "a.xmp", "<x/>"}), false},
 	} {
 		up := newUpstream(t)
-		cfg := testConfig(t, up)
-		cfg.AllowUpload = true
-		var logs bytes.Buffer
-		p := New(cfg, slog.New(slog.NewTextHandler(&logs, nil)))
+		p, logs := newLoggedProxy(t, up, func(c *Config) { c.AllowUpload = true })
 		if w := do(p, uploadRequest(t, c.parts)); w.Code != http.StatusBadRequest {
 			t.Errorf("%s: got %d", c.name, w.Code)
 		}
@@ -886,10 +880,7 @@ func TestRedactURL(t *testing.T) {
 // logged: that log line is written before credentials are stripped.
 func TestRateLimitLogRedacted(t *testing.T) {
 	up := newUpstream(t)
-	var buf bytes.Buffer
-	cfg := testConfig(t, up)
-	cfg.FailLimit = 1
-	p := New(cfg, slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	p, buf := newLoggedProxy(t, up, func(c *Config) { c.FailLimit = 1 })
 	p.limiter.fail(testIP, nil)
 	if w := do(p, get("/api/nope?apiKey=SECRET")); w.Code != http.StatusTooManyRequests {
 		t.Fatalf("got %d, want 429", w.Code)

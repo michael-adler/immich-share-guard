@@ -12,11 +12,12 @@
 package proxy
 
 import (
-	"bytes"
 	_ "embed"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -52,10 +53,8 @@ func (doc *specDoc) canon(v any, stack []string) any {
 	case map[string]any:
 		if ref, ok := x["$ref"].(string); ok {
 			name := strings.TrimPrefix(ref, "#/components/schemas/")
-			for _, s := range stack {
-				if s == name {
-					return map[string]any{"$ref": name}
-				}
+			if slices.Contains(stack, name) {
+				return map[string]any{"$ref": name}
 			}
 			target, ok := doc.schemas[name]
 			if !ok {
@@ -193,13 +192,12 @@ func compareShape(rt *route, got map[string]any, add func(route, kind, format st
 		w, inWant := want[key]
 		switch {
 		case inGot && inWant:
-			gj, wj := canonJSON(g), canonJSON(w)
-			if !bytes.Equal(gj, wj) {
-				add(id, "request schema changed", "%s: reviewed %s, now %s", key, truncate(string(wj), 200), truncate(string(gj), 200))
+			if !reflect.DeepEqual(g, w) {
+				add(id, "request schema changed", "%s: reviewed %s, now %s", key, compact(w), compact(g))
 			}
 		case named(key):
 		case inGot:
-			add(id, "request schema changed", "%s: added %s", key, truncate(string(canonJSON(g)), 200))
+			add(id, "request schema changed", "%s: added %s", key, compact(g))
 		default:
 			add(id, "request schema changed", "%s: removed", key)
 		}
@@ -217,11 +215,9 @@ func union(a, b map[string]any) map[string]bool {
 	return out
 }
 
-// canonJSON encodes v with sorted map keys and numbers as decoded.
-func canonJSON(v any) []byte {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
-	return bytes.TrimSpace(buf.Bytes())
+// compact returns v as JSON, shortened for a report. v was decoded from JSON,
+// so encoding can't fail.
+func compact(v any) string {
+	b, _ := encodeJSON(v)
+	return truncate(string(b), 200)
 }

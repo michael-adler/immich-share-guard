@@ -17,6 +17,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -116,68 +117,90 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if p.limiter.blocked(info.ip) {
 		if !p.cfg.LogOnly {
-			p.log.Debug("rate limited", "ip", info.ip, "method", r.Method, "url", redactURL(r.URL))
+			p.log.Debug("rate limited", requestAttrs(r, info.ip)...)
 			writeError(w, http.StatusTooManyRequests)
 			return
 		}
-		p.log.Warn("would rate limit", "ip", info.ip, "method", r.Method, "url", redactURL(r.URL))
+		p.log.Warn("would rate limit", requestAttrs(r, info.ip)...)
 	}
 
 	if stripped := sanitizeRequest(r); len(stripped) > 0 {
-		p.log.Info("stripped credentials", "ip", info.ip, "method", r.Method, "url", redactURL(r.URL), "items", stripped)
+		p.log.Info("stripped credentials", append(requestAttrs(r, info.ip), "items", stripped)...)
 	}
 
 	defer p.release(info)
 	v := p.check(r, info)
-	switch {
-	case v.status != 0:
-	case info.route == nil:
-		if isShareEntry(r.URL) && !p.reserve(info) {
-			v = tooManyPending
-		}
-	case info.route.noShareCheck:
-		if info.route.testsCookie {
-			info.guesses = cookieGuesses(r.Header.Get("Cookie"))
-		}
-		if !p.reserve(info) {
-			v = tooManyPending
-		}
-	case !info.route.public:
-		if v = p.checkShare(r, info); v.status == 0 {
-			// The share is accessible. Don't hold the place for a long download.
-			p.release(info)
-		}
-	}
 	if v.status == 0 {
-		p.log.Debug("allow", "ip", info.ip, "method", r.Method, "url", redactURL(r.URL))
-	} else {
-		attrs := []any{"status", v.status, "reason", v.reason, "ip", info.ip, "method", r.Method, "url", redactURL(r.URL)}
-		switch {
-		case v.drift && p.cfg.LogOnly:
-			p.log.Warn(driftMsg+": would block", attrs...)
-		case p.cfg.LogOnly:
-			p.log.Warn("would block", attrs...)
-		case v.status == http.StatusTooManyRequests:
-			p.log.Debug("rate limited", attrs...)
-			writeError(w, v.status)
-			return
-		case v.status == http.StatusBadGateway:
-			p.log.Error("share check failed", attrs...)
-			writeError(w, v.status)
-			return
-		default:
-			if v.drift {
-				p.log.Warn(driftMsg+": blocked", attrs...)
-			} else {
-				p.log.Info("blocked", attrs...)
-			}
-			writeError(w, v.status)
-			return
-		}
+		v = p.admit(r, info)
+	}
+	p.logVerdict(v, r, info)
+	if v.status != 0 && !p.cfg.LogOnly {
+		writeError(w, v.status)
+		return
 	}
 
 	r = r.WithContext(context.WithValue(r.Context(), ctxKey{}, info))
 	p.rp.ServeHTTP(w, r)
+}
+
+// admit decides whether a request that passed check may be forwarded now. It
+// runs the share check for routes that need it, and reserves places in the
+// failure limit for requests on which Immich tests a guess.
+func (p *Proxy) admit(r *http.Request, info *reqInfo) verdict {
+	if info.route == nil {
+		if !isShareEntry(r.URL) {
+			return allow
+		}
+	} else {
+		switch info.route.access {
+		case accessPublic:
+			return allow
+		case accessLogin:
+		case accessCookie:
+			info.guesses = cookieGuesses(r.Header.Get("Cookie"))
+		case accessShare:
+			fallthrough
+		default: // any other value gets the strictest check
+			v := p.checkShare(r, info)
+			if v.status == 0 {
+				// The share is accessible. Don't hold the place for a long download.
+				p.release(info)
+			}
+			return v
+		}
+	}
+	if !p.reserve(info) {
+		return tooManyPending
+	}
+	return allow
+}
+
+func (p *Proxy) logVerdict(v verdict, r *http.Request, info *reqInfo) {
+	attrs := requestAttrs(r, info.ip)
+	if v.status == 0 {
+		p.log.Debug("allow", attrs...)
+		return
+	}
+	attrs = append([]any{"status", v.status, "reason", v.reason}, attrs...)
+	switch {
+	case v.drift && p.cfg.LogOnly:
+		p.log.Warn(driftMsg+": would block", attrs...)
+	case p.cfg.LogOnly:
+		p.log.Warn("would block", attrs...)
+	case v.status == http.StatusTooManyRequests:
+		p.log.Debug("rate limited", attrs...)
+	case v.status == http.StatusBadGateway:
+		p.log.Error("share check failed", attrs...)
+	case v.drift:
+		p.log.Warn(driftMsg+": blocked", attrs...)
+	default:
+		p.log.Info("blocked", attrs...)
+	}
+}
+
+// requestAttrs returns the log attributes that identify a request.
+func requestAttrs(r *http.Request, ip string) []any {
+	return []any{"ip", ip, "method", r.Method, "url", redactURL(r.URL)}
 }
 
 var tooManyPending = reject(http.StatusTooManyRequests, "too many pending requests")
@@ -304,7 +327,7 @@ func (p *Proxy) checkAPI(r *http.Request, info *reqInfo) verdict {
 			return drifted(http.StatusBadRequest, "missing query parameter "+strconv.Quote(name))
 		}
 	}
-	if !rt.public && q.Get("key") == "" && q.Get("slug") == "" {
+	if rt.access != accessPublic && q.Get("key") == "" && q.Get("slug") == "" {
 		return reject(http.StatusUnauthorized, "missing share key")
 	}
 	for _, name := range sortedKeys(rt.denyHeaders) {
@@ -318,6 +341,9 @@ func (p *Proxy) checkAPI(r *http.Request, info *reqInfo) verdict {
 		}
 	}
 
+	if rt.body != bodyNone && r.Header.Get("Content-Encoding") != "" {
+		return reject(http.StatusUnsupportedMediaType, "encoded request body")
+	}
 	switch rt.body {
 	case bodyNone:
 		if hasBody(r) {
@@ -371,27 +397,20 @@ func (p *Proxy) checkShare(r *http.Request, info *reqInfo) verdict {
 }
 
 func (p *Proxy) canonBody(r *http.Request, rt *route) verdict {
-	if r.Header.Get("Content-Encoding") != "" {
-		return reject(http.StatusUnsupportedMediaType, "encoded request body")
-	}
-	if r.Body == nil {
-		r.Body = http.NoBody
-	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, p.cfg.MaxBody+1))
+	orig := r.Body
+	raw, tooLarge, err := readLimited(orig, p.cfg.MaxBody)
 	if err != nil {
 		return reject(http.StatusBadRequest, "reading body: "+err.Error())
 	}
-	if int64(len(raw)) > p.cfg.MaxBody {
-		// Restore what was read, followed by the rest, for log-only mode.
-		r.Body = readCloser{io.MultiReader(bytes.NewReader(raw), r.Body), r.Body}
+	r.Body = unread(raw, orig) // for log-only mode, if the body is rejected
+	if tooLarge {
 		return reject(http.StatusRequestEntityTooLarge, "body too large")
 	}
 	canon, ct, err := rt.bodyFn(raw, r.Header.Get("Content-Type"))
 	if err != nil {
-		setBody(r, raw, r.Header.Get("Content-Type"))
 		return rejectBody("body", err)
 	}
-	setBody(r, canon, ct)
+	setBody(r, readCloser{bytes.NewReader(canon), orig}, int64(len(canon)), ct)
 	return allow
 }
 
@@ -400,14 +419,18 @@ type readCloser struct {
 	io.Closer
 }
 
-func setBody(r *http.Request, b []byte, contentType string) {
-	r.Body = io.NopCloser(bytes.NewReader(b))
-	r.ContentLength = int64(len(b))
+// unread returns body with head, which was already read from it, put back.
+func unread(head []byte, body io.ReadCloser) io.ReadCloser {
+	return readCloser{io.MultiReader(bytes.NewReader(head), body), body}
+}
+
+// setBody replaces the request's body. length is -1 if it isn't known.
+func setBody(r *http.Request, body io.ReadCloser, length int64, contentType string) {
+	r.Body = body
+	r.ContentLength = length
 	r.TransferEncoding = nil
 	r.Header.Del("Content-Length")
-	if contentType != "" {
-		r.Header.Set("Content-Type", contentType)
-	}
+	r.Header.Set("Content-Type", contentType)
 }
 
 func hasBody(r *http.Request) bool {
@@ -477,7 +500,7 @@ func (p *Proxy) rewrite(pr *httputil.ProxyRequest) {
 	if pr.In.TLS != nil {
 		proto = "https"
 	}
-	if p.trustedRemote(pr.In) {
+	if p.trusted(net.ParseIP(remoteHost(pr.In))) {
 		if v := lastForwarded(pr.In.Header, "X-Forwarded-Proto"); v == "http" || v == "https" {
 			proto = v
 		}
@@ -503,16 +526,24 @@ func (p *Proxy) rewrite(pr *httputil.ProxyRequest) {
 // proxy. Some proxies, Apache's mod_proxy among them, append to a value the
 // client sent instead of replacing it, so earlier entries can be forged.
 func lastForwarded(h http.Header, name string) string {
-	vals := h.Values(name)
-	for i := len(vals) - 1; i >= 0; i-- {
-		parts := strings.Split(vals[i], ",")
-		for j := len(parts) - 1; j >= 0; j-- {
-			if v := strings.TrimSpace(parts[j]); v != "" {
-				return v
-			}
+	for _, v := range slices.Backward(forwardedValues(h, name)) {
+		if v != "" {
+			return v
 		}
 	}
 	return ""
+}
+
+// forwardedValues returns the entries of a comma-separated forwarding header,
+// across all its lines. Empty entries are kept.
+func forwardedValues(h http.Header, name string) []string {
+	var out []string
+	for _, line := range h.Values(name) {
+		for _, v := range strings.Split(line, ",") {
+			out = append(out, strings.TrimSpace(v))
+		}
+	}
+	return out
 }
 
 // A host name or IP literal with an optional port.
@@ -541,12 +572,11 @@ func (p *Proxy) modifyResponse(resp *http.Response) error {
 	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
 		// Includes invalid share keys and "no access" to asset or album IDs.
 		p.fail(info)
-		p.log.Debug("upstream rejected", "status", resp.StatusCode, "ip", info.ip,
-			"method", resp.Request.Method, "url", redactURL(resp.Request.URL))
+		p.log.Debug("upstream rejected", append([]any{"status", resp.StatusCode}, requestAttrs(resp.Request, info.ip)...)...)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 ||
-		mediaType(resp.Header.Get("Content-Type")) != "application/json" {
+		mediaType(resp.Header.Get("Content-Type")) != typeJSON {
 		return nil
 	}
 	if resp.Request.Method == http.MethodHead {
@@ -559,12 +589,12 @@ func (p *Proxy) modifyResponse(resp *http.Response) error {
 	if ce := resp.Header.Get("Content-Encoding"); ce != "" && ce != "identity" {
 		return fmt.Errorf("unexpected content encoding %q on JSON response", ce)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, p.cfg.MaxScrubBody+1))
+	raw, tooLarge, err := readLimited(resp.Body, p.cfg.MaxScrubBody)
 	resp.Body.Close()
 	if err != nil {
 		return err
 	}
-	if int64(len(raw)) > p.cfg.MaxScrubBody {
+	if tooLarge {
 		return errors.New("JSON response too large to scrub")
 	}
 	out := raw
@@ -628,12 +658,13 @@ func writeError(w http.ResponseWriter, status int) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"message": http.StatusText(status), "statusCode": status})
 }
 
-func (p *Proxy) trustedRemote(r *http.Request) bool {
+// remoteHost returns the address of the connecting peer, without the port.
+func remoteHost(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		host = r.RemoteAddr
+		return r.RemoteAddr
 	}
-	return p.trusted(net.ParseIP(host))
+	return host
 }
 
 func (p *Proxy) trusted(ip net.IP) bool {
@@ -651,21 +682,12 @@ func (p *Proxy) trusted(ip net.IP) bool {
 // clientIP returns the remote address, or, when the request comes from a
 // trusted proxy, the rightmost untrusted address in X-Forwarded-For.
 func (p *Proxy) clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
+	host := remoteHost(r)
 	if !p.trusted(net.ParseIP(host)) {
 		return host
 	}
-	var hops []string
-	for _, v := range r.Header.Values("X-Forwarded-For") {
-		for _, h := range strings.Split(v, ",") {
-			hops = append(hops, strings.TrimSpace(h))
-		}
-	}
-	for i := len(hops) - 1; i >= 0; i-- {
-		ip := net.ParseIP(hops[i])
+	for _, hop := range slices.Backward(forwardedValues(r.Header, "X-Forwarded-For")) {
+		ip := net.ParseIP(hop)
 		if ip == nil {
 			break
 		}

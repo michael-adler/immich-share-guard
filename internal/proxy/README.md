@@ -15,6 +15,7 @@ The proxy itself. `cmd/immich-share-guard` reads the settings, builds a
 | `ratelimit.go` | Per-IP failure limit and backoff |
 | `drift.go` | Drift check of the allowlist against Immich's OpenAPI spec |
 | `shape.go` | Request shapes for the drift check |
+| `util.go` | Small helpers shared by the package |
 | `reviewed-api.json` | Reviewed request shapes, built into the binary |
 | `testdata/` | The reviewed Immich spec |
 | `proxy_test.go` | Tests of request handling |

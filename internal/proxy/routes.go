@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -20,18 +21,19 @@ func re(pattern string) validator {
 }
 
 func oneOf(values ...string) validator {
-	return func(s string) bool {
-		for _, v := range values {
-			if s == v {
-				return true
-			}
-		}
-		return false
-	}
+	return func(s string) bool { return slices.Contains(values, s) }
 }
 
+// Patterns used in both the API validators and the web paths.
+const (
+	uuidPat = `[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`
+	// Share keys are 50 random bytes, base64url (67 chars) or hex (100 chars).
+	shareKeyPat = `[A-Za-z0-9_-]{16,128}`
+	slugPat     = `[A-Za-z0-9_.~-]{1,128}`
+)
+
 var (
-	vUUID       = re(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	vUUID       = re(`^` + uuidPat + `$`)
 	vInt        = re(`^[0-9]{1,9}$`)
 	vNumber     = re(`^[0-9]{1,9}(\.[0-9]{1,9})?$`)
 	vBool       = oneOf("true", "false")
@@ -41,11 +43,10 @@ var (
 	// The web UI uses the asset thumbhash (base64) as a cache-busting "c" parameter.
 	vCacheKey = re(`^[A-Za-z0-9+/=_.:-]{1,128}$`)
 	// HLS segment file names. No leading dot, so no "..".
-	vSegment = re(`^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$`)
-	// Share keys are 50 random bytes, base64url (67 chars) or hex (100 chars).
-	vShareKey = re(`^[A-Za-z0-9_-]{16,128}$`)
+	vSegment  = re(`^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$`)
+	vShareKey = re(`^` + shareKeyPat + `$`)
 	vDateTime = re(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$`)
-	vSlug     = re(`^[A-Za-z0-9_.~-]{1,128}$`)
+	vSlug     = re(`^` + slugPat + `$`)
 	// Any single path segment. Used only for spec routes the proxy doesn't
 	// serve, to classify blocked requests.
 	vAny = re(`^[^/]+$`)
@@ -92,6 +93,24 @@ const (
 // content type to forward upstream.
 type bodyFn func(raw []byte, contentType string) (canon []byte, canonType string, err error)
 
+// access is how a route's share key and password are checked.
+type access int
+
+const (
+	// accessShare requires a share key that passes the shared-links/me check
+	// (see sharecheck.go). It is the zero value, so it applies unless a route
+	// says otherwise.
+	accessShare access = iota
+	// accessLogin requires a share key, but skips that check, because Immich
+	// checks the password in the request itself.
+	accessLogin
+	// accessCookie is the same for a route on which Immich checks the share
+	// cookie, so that a denial means every token in it was wrong.
+	accessCookie
+	// accessPublic requires no share key.
+	accessPublic
+)
+
 type segment struct {
 	literal string
 	param   validator // nil for a literal segment
@@ -101,13 +120,7 @@ type route struct {
 	method  string
 	pattern string // relative to /api/, e.g. "assets/{id}/thumbnail"
 	segs    []segment
-	public  bool // no share key required
-	// noShareCheck skips the shared-links/me pre-check (see sharecheck.go).
-	// Only for routes where Immich checks the share password itself.
-	noShareCheck bool
-	// testsCookie marks a noShareCheck route on which Immich checks the share
-	// cookie, so that a denial means every token in it was wrong.
-	testsCookie bool
+	access  access
 
 	// Every query parameter Immich documents for the route must be either
 	// allowed (query) or denied with a reason (deny). key and slug are
@@ -195,15 +208,15 @@ func buildRoutes(cfg Config) []*route {
 	bucket := map[string]validator{"albumId": vUUID, "order": vOrder, "timeBucket": vTimeBucket}
 
 	rs := []*route{
-		{method: http.MethodGet, pattern: "server/config", public: true},
-		{method: http.MethodGet, pattern: "server/features", public: true},
+		{method: http.MethodGet, pattern: "server/config", access: accessPublic},
+		{method: http.MethodGet, pattern: "server/features", access: accessPublic},
 		// Loaded at startup by the web app's upload manager, even without uploads.
-		{method: http.MethodGet, pattern: "server/media-types", public: true},
+		{method: http.MethodGet, pattern: "server/media-types", access: accessPublic},
 		// Loaded at startup since Immich 3.4 (the route exists since 3.2).
-		{method: http.MethodGet, pattern: "public/config", public: true},
+		{method: http.MethodGet, pattern: "public/config", access: accessPublic},
 
-		{method: http.MethodGet, pattern: "shared-links/me", noShareCheck: true, testsCookie: true},
-		{method: http.MethodPost, pattern: "shared-links/login", noShareCheck: true,
+		{method: http.MethodGet, pattern: "shared-links/me", access: accessCookie},
+		{method: http.MethodPost, pattern: "shared-links/login", access: accessLogin,
 			body: bodyCanon, bodyFn: canonLogin, bodySpec: &loginPolicy},
 
 		{method: http.MethodGet, pattern: "albums/{id}"},
@@ -253,6 +266,10 @@ func matchRoute(routes []*route, method, rel string) *route {
 	return nil
 }
 
+// The part of a share page's path after the key or slug, from the SvelteKit
+// route share/[key]/[[photos=photos]]/[[assetId=id]].
+const webShareTail = `(/photos)?(/` + uuidPat + `)?/?$`
+
 // Web (non-API) paths. Everything here is GET/HEAD only.
 var (
 	// Any single-segment root file with an asset extension. This covers
@@ -261,10 +278,8 @@ var (
 	// generic app page, which exposes nothing.
 	reWebStatic = regexp.MustCompile(`^/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}\.(png|ico|svg|json|css|txt|webmanifest)$`)
 	reWebApp    = regexp.MustCompile(`^/_app/[A-Za-z0-9_.~/-]+$`)
-	// SvelteKit route share/[key]/[[photos=photos]]/[[assetId=id]]
-	uuidRe     = `[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`
-	reWebShare = regexp.MustCompile(`^/share/[A-Za-z0-9_-]{16,128}(/photos)?(/` + uuidRe + `)?/?$`)
-	reWebSlug  = regexp.MustCompile(`^/s/[A-Za-z0-9_.~-]{1,128}(/photos)?(/` + uuidRe + `)?/?$`)
+	reWebShare  = regexp.MustCompile(`^/share/` + shareKeyPat + webShareTail)
+	reWebSlug   = regexp.MustCompile(`^/s/` + slugPat + webShareTail)
 )
 
 func webPathAllowed(path string, allowSlugs bool) bool {

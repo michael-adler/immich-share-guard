@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
-	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -197,34 +196,9 @@ func TestDriftDetects(t *testing.T) {
 	}
 }
 
-type syncBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
-}
-
-func (s *syncBuffer) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.Write(p)
-}
-
-func (s *syncBuffer) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.String()
-}
-
-func newLoggedProxy(t *testing.T, up *upstream) (*Proxy, *syncBuffer) {
-	t.Helper()
-	cfg := testConfig(t, up)
-	cfg.FailLimit = 0
-	buf := &syncBuffer{}
-	return New(cfg, slog.New(slog.NewTextHandler(buf, nil))), buf
-}
-
 func TestBlockedRequestClassification(t *testing.T) {
 	up := newUpstream(t)
-	p, logs := newLoggedProxy(t, up)
+	p, logs := newLoggedProxy(t, up, func(c *Config) { c.FailLimit = 0 })
 	info, _, err := analyzeSpec(mutatedSpec(t), p.routes)
 	if err != nil {
 		t.Fatal(err)
@@ -287,7 +261,7 @@ func TestWatchSpec(t *testing.T) {
 		_, _ = w.Write(spec)
 	}
 	fails = 3
-	p, logs := newLoggedProxy(t, up)
+	p, logs := newLoggedProxy(t, up, func(c *Config) { c.FailLimit = 0 })
 	p.cfg.SpecInterval = 20 * time.Millisecond
 	p.specRetryMin, p.specRetryMax = time.Millisecond, 4*time.Millisecond
 

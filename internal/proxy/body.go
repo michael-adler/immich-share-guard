@@ -16,13 +16,18 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
 )
 
 const maxAssetIDs = 100_000
+
+const (
+	typeJSON = "application/json"
+	typeForm = "application/x-www-form-urlencoded"
+)
 
 // bodyPolicy records the decision for every field of a request body: allowed
 // fields come from the canonical struct, denied fields carry a reason. The
@@ -61,10 +66,8 @@ func rejectBody(what string, err error) verdict {
 }
 
 func (p *bodyPolicy) check(field string) error {
-	for _, a := range p.allowed {
-		if field == a {
-			return nil
-		}
+	if slices.Contains(p.allowed, field) {
+		return nil
 	}
 	return &fieldError{field: field, reason: p.deny[field]}
 }
@@ -125,12 +128,7 @@ func decodeChecked(raw []byte, policy *bodyPolicy, v any) error {
 	if err := json.Unmarshal(raw, &top); err != nil {
 		return errors.New("body must be a JSON object")
 	}
-	keys := make([]string, 0, len(top))
-	for k := range top {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
+	for _, k := range sortedKeys(top) {
 		if err := policy.check(k); err != nil {
 			return err
 		}
@@ -158,52 +156,65 @@ func checkUUIDs(ids []string) error {
 	return nil
 }
 
-func requireJSON(contentType string) error {
-	if mediaType(contentType) != "application/json" {
-		return fmt.Errorf("content type %q, want application/json", contentType)
+// canonJSON returns a bodyFn for a JSON body with T's fields. validate checks
+// the decoded values.
+func canonJSON[T any](policy *bodyPolicy, validate func(*T) error) bodyFn {
+	return func(raw []byte, contentType string) ([]byte, string, error) {
+		if mediaType(contentType) != typeJSON {
+			return nil, "", fmt.Errorf("content type %q, want %s", contentType, typeJSON)
+		}
+		var b T
+		if err := decodeChecked(raw, policy, &b); err != nil {
+			return nil, "", err
+		}
+		if err := validate(&b); err != nil {
+			return nil, "", err
+		}
+		out, err := json.Marshal(b)
+		return out, typeJSON, err
+	}
+}
+
+var (
+	canonLogin        = canonJSON(&loginPolicy, (*loginBody).validate)               // POST shared-links/login
+	canonDownloadInfo = canonJSON(&downloadInfoPolicy, (*downloadInfoBody).validate) // POST download/info
+	canonArchiveJSON  = canonJSON(&downloadArchivePolicy, (*downloadArchiveBody).validate)
+)
+
+func (b *loginBody) validate() error {
+	if b.Password == nil || *b.Password == "" || len(*b.Password) > 1024 {
+		return errors.New("password missing or too long")
 	}
 	return nil
 }
 
-// POST shared-links/login
-func canonLogin(raw []byte, contentType string) ([]byte, string, error) {
-	if err := requireJSON(contentType); err != nil {
-		return nil, "", err
-	}
-	var b loginBody
-	if err := decodeChecked(raw, &loginPolicy, &b); err != nil {
-		return nil, "", err
-	}
-	if b.Password == nil || *b.Password == "" || len(*b.Password) > 1024 {
-		return nil, "", errors.New("password missing or too long")
-	}
-	out, err := json.Marshal(b)
-	return out, "application/json", err
-}
-
-// POST download/info
-func canonDownloadInfo(raw []byte, contentType string) ([]byte, string, error) {
-	if err := requireJSON(contentType); err != nil {
-		return nil, "", err
-	}
-	var b downloadInfoBody
-	if err := decodeChecked(raw, &downloadInfoPolicy, &b); err != nil {
-		return nil, "", err
-	}
+func (b *downloadInfoBody) validate() error {
 	if b.AlbumID == nil && len(b.AssetIDs) == 0 {
-		return nil, "", errors.New("need albumId or assetIds")
+		return errors.New("need albumId or assetIds")
 	}
 	if b.AlbumID != nil && !vUUID(*b.AlbumID) {
-		return nil, "", errors.New("invalid albumId")
+		return errors.New("invalid albumId")
 	}
 	if err := checkUUIDs(b.AssetIDs); err != nil {
-		return nil, "", err
+		return err
 	}
 	if b.ArchiveSize != nil && *b.ArchiveSize < 1 {
-		return nil, "", errors.New("invalid archiveSize")
+		return errors.New("invalid archiveSize")
 	}
-	out, err := json.Marshal(b)
-	return out, "application/json", err
+	return nil
+}
+
+func (b *downloadArchiveBody) validate() error {
+	if len(b.AssetIDs) == 0 {
+		return errors.New("assetIds missing")
+	}
+	if err := checkUUIDs(b.AssetIDs); err != nil {
+		return err
+	}
+	if b.ArchiveName != nil {
+		return checkArchiveName(*b.ArchiveName)
+	}
+	return nil
 }
 
 func checkArchiveName(name string) error {
@@ -218,83 +229,60 @@ func checkArchiveName(name string) error {
 	return nil
 }
 
-// POST download/archive. The web UI submits an HTML form
-// (assetIds=<comma-separated>, archiveName, edited). Immich also accepts
+// POST download/archive. The web UI submits an HTML form. Immich also accepts
 // JSON, which is what its spec documents. The body is re-encoded in the
 // format it arrived in.
 func canonDownloadArchive(raw []byte, contentType string) ([]byte, string, error) {
 	switch mediaType(contentType) {
-	case "application/x-www-form-urlencoded":
-		vals, err := url.ParseQuery(string(raw))
-		if err != nil {
-			return nil, "", err
-		}
-		keys := make([]string, 0, len(vals))
-		for k := range vals {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		out := url.Values{}
-		for _, k := range keys {
-			v := vals[k]
-			if err := downloadArchivePolicy.check(k); err != nil {
-				return nil, "", err
-			}
-			if len(v) != 1 {
-				return nil, "", fmt.Errorf("repeated form field %q", k)
-			}
-			switch k {
-			case "assetIds":
-				ids := strings.Split(v[0], ",")
-				if err := checkUUIDs(ids); err != nil {
-					return nil, "", err
-				}
-				out.Set(k, strings.Join(ids, ","))
-			case "archiveName":
-				if err := checkArchiveName(v[0]); err != nil {
-					return nil, "", err
-				}
-				out.Set(k, v[0])
-			case "edited":
-				if !vBool(v[0]) {
-					return nil, "", errors.New("invalid edited")
-				}
-				out.Set(k, v[0])
-			default:
-				// A field added to downloadArchiveBody without form handling.
-				return nil, "", &fieldError{field: k}
-			}
-		}
-		if out.Get("assetIds") == "" {
-			return nil, "", errors.New("assetIds missing")
-		}
-		return []byte(out.Encode()), "application/x-www-form-urlencoded", nil
-
-	case "application/json":
-		var b downloadArchiveBody
-		if err := decodeChecked(raw, &downloadArchivePolicy, &b); err != nil {
-			return nil, "", err
-		}
-		if len(b.AssetIDs) == 0 {
-			return nil, "", errors.New("assetIds missing")
-		}
-		if err := checkUUIDs(b.AssetIDs); err != nil {
-			return nil, "", err
-		}
-		if b.ArchiveName != nil {
-			if err := checkArchiveName(*b.ArchiveName); err != nil {
-				return nil, "", err
-			}
-		}
-		out, err := json.Marshal(b)
-		return out, "application/json", err
+	case typeForm:
+		return canonArchiveForm(raw)
+	case typeJSON:
+		return canonArchiveJSON(raw, contentType)
 	}
 	return nil, "", fmt.Errorf("unsupported content type %q", contentType)
 }
 
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
+// canonArchiveForm handles the form: assetIds=<comma-separated>, archiveName,
+// edited.
+func canonArchiveForm(raw []byte) ([]byte, string, error) {
+	vals, err := url.ParseQuery(string(raw))
+	if err != nil {
+		return nil, "", err
 	}
-	return s[:n] + "..."
+	var b downloadArchiveBody
+	for _, k := range sortedKeys(vals) {
+		if err := downloadArchivePolicy.check(k); err != nil {
+			return nil, "", err
+		}
+		if len(vals[k]) != 1 {
+			return nil, "", fmt.Errorf("repeated form field %q", k)
+		}
+		v := vals[k][0]
+		switch k {
+		case "assetIds":
+			b.AssetIDs = strings.Split(v, ",")
+		case "archiveName":
+			b.ArchiveName = &v
+		case "edited":
+			if !vBool(v) {
+				return nil, "", errors.New("invalid edited")
+			}
+			edited := v == "true"
+			b.Edited = &edited
+		default:
+			// A field added to downloadArchiveBody without form handling.
+			return nil, "", &fieldError{field: k}
+		}
+	}
+	if err := b.validate(); err != nil {
+		return nil, "", err
+	}
+	out := url.Values{"assetIds": {strings.Join(b.AssetIDs, ",")}}
+	if b.ArchiveName != nil {
+		out.Set("archiveName", *b.ArchiveName)
+	}
+	if b.Edited != nil {
+		out.Set("edited", strconv.FormatBool(*b.Edited))
+	}
+	return []byte(out.Encode()), typeForm, nil
 }

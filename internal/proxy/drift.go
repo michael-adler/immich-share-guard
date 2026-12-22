@@ -25,7 +25,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
 	"strings"
 	"time"
 )
@@ -162,15 +161,6 @@ func (doc *specDoc) bodyFields(op *specOp) map[string]bool {
 	return out
 }
 
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
 // analyzeSpec compares routes with an OpenAPI spec.
 func analyzeSpec(raw []byte, routes []*route) (*specInfo, []driftIssue, error) {
 	doc, ops, err := parseSpec(raw)
@@ -212,9 +202,9 @@ func analyzeSpec(raw []byte, routes []*route) (*specInfo, []driftIssue, error) {
 			continue
 		}
 		switch {
-		case rt.public && len(op.Security) > 0:
+		case rt.access == accessPublic && len(op.Security) > 0:
 			add(id, "no longer public", "the spec now requires authentication")
-		case !rt.public && !op.shareCapable():
+		case rt.access != accessPublic && !op.shareCapable():
 			add(id, "no longer accepts share keys", "the spec has no key parameter")
 		}
 		compareShape(rt, doc.shape(op), add)
@@ -365,6 +355,9 @@ func (p *Proxy) reportDrift(info *specInfo, issues []driftIssue) {
 	}
 }
 
+// maxSpec limits the size of the upstream spec.
+const maxSpec = 64 << 20
+
 func fetchSpec(ctx context.Context, client *http.Client, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -378,7 +371,11 @@ func fetchSpec(ctx context.Context, client *http.Client, url string) ([]byte, er
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("status %s", resp.Status)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	raw, tooLarge, err := readLimited(resp.Body, maxSpec)
+	if err == nil && tooLarge {
+		err = fmt.Errorf("spec is larger than %d bytes", maxSpec)
+	}
+	return raw, err
 }
 
 // CheckSpec runs the drift check against a spec file's contents, for
