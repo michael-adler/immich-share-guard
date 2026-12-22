@@ -15,7 +15,6 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"reflect"
 	"slices"
 	"sort"
@@ -56,7 +55,7 @@ func (doc *specDoc) canon(v any, stack []string) any {
 			if slices.Contains(stack, name) {
 				return map[string]any{"$ref": name}
 			}
-			target, ok := doc.schemas[name]
+			target, ok := doc.Components.Schemas[name]
 			if !ok {
 				return map[string]any{"$ref": name, "missing": true}
 			}
@@ -108,33 +107,22 @@ func sortedList(v any) any {
 // (the rest of the schema).
 func (doc *specDoc) shape(op *specOp) map[string]any {
 	out := map[string]any{}
-	if perm, ok := op.raw["x-immich-permission"]; ok {
-		out["permission"] = perm
+	if op.Permission != nil {
+		out["permission"] = op.Permission
 	}
-	params, _ := op.raw["parameters"].([]any)
-	for _, p := range params {
-		m, ok := p.(map[string]any)
+	for _, prm := range op.Parameters {
+		out[prm.In+" "+prm.name()] = map[string]any{"required": prm.Required, "schema": doc.canon(prm.Schema, nil)}
+	}
+	if op.RequestBody == nil {
+		return out
+	}
+	if op.RequestBody.Required != nil {
+		out["body required"] = *op.RequestBody.Required
+	}
+	for ct, c := range op.RequestBody.Content {
+		s, ok := doc.canon(c.Schema, nil).(map[string]any)
 		if !ok {
-			continue
-		}
-		name, _ := m["name"].(string)
-		in, _ := m["in"].(string)
-		if in == "header" {
-			name = http.CanonicalHeaderKey(name)
-		}
-		req, _ := m["required"].(bool)
-		out[in+" "+name] = map[string]any{"required": req, "schema": doc.canon(m["schema"], nil)}
-	}
-	body, _ := op.raw["requestBody"].(map[string]any)
-	if req, ok := body["required"]; ok {
-		out["body required"] = req
-	}
-	content, _ := body["content"].(map[string]any)
-	for ct, c := range content {
-		cm, _ := c.(map[string]any)
-		s, ok := doc.canon(cm["schema"], nil).(map[string]any)
-		if !ok {
-			out["body "+ct] = cm["schema"]
+			out["body "+ct] = c.Schema
 			continue
 		}
 		props, _ := s["properties"].(map[string]any)

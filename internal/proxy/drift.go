@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -50,47 +51,50 @@ type specInfo struct {
 	shareRoutes []*route
 }
 
+// specDoc and specOp hold the parts of the spec the check uses. Schemas are
+// left as decoded JSON, and canon resolves their $refs.
 type specDoc struct {
 	Info struct {
 		Version string `json:"version"`
 	} `json:"info"`
 	Paths      map[string]map[string]json.RawMessage `json:"paths"`
 	Components struct {
-		Schemas map[string]specSchema `json:"schemas"`
+		Schemas map[string]any `json:"schemas"`
 	} `json:"components"`
-
-	schemas map[string]any // components.schemas, undecoded
 }
 
 type specOp struct {
-	Parameters []struct {
-		Name string `json:"name"`
-		In   string `json:"in"`
-	} `json:"parameters"`
+	Parameters  []specParam `json:"parameters"`
 	RequestBody *struct {
-		Content map[string]struct {
-			Schema specSchema `json:"schema"`
+		Required *bool `json:"required"`
+		Content  map[string]struct {
+			Schema any `json:"schema"`
 		} `json:"content"`
 	} `json:"requestBody"`
-	Security []json.RawMessage `json:"security"`
-
-	raw map[string]any
+	Security   []json.RawMessage `json:"security"`
+	Permission any               `json:"x-immich-permission"`
 }
 
-type specSchema struct {
-	Ref        string                     `json:"$ref"`
-	Properties map[string]json.RawMessage `json:"properties"`
+type specParam struct {
+	Name     string `json:"name"`
+	In       string `json:"in"`
+	Required bool   `json:"required"`
+	Schema   any    `json:"schema"`
+}
+
+// name returns the parameter's name, in canonical form for a header.
+func (prm *specParam) name() string {
+	if prm.In == "header" {
+		return http.CanonicalHeaderKey(prm.Name)
+	}
+	return prm.Name
 }
 
 func (op *specOp) params(in string) map[string]bool {
 	out := map[string]bool{}
-	for _, p := range op.Parameters {
-		if p.In == in {
-			if in == "header" {
-				out[http.CanonicalHeaderKey(p.Name)] = true
-			} else {
-				out[p.Name] = true
-			}
+	for _, prm := range op.Parameters {
+		if prm.In == in {
+			out[prm.name()] = true
 		}
 	}
 	return out
@@ -108,15 +112,6 @@ func parseSpec(raw []byte) (*specDoc, map[string]*specOp, error) {
 	if len(doc.Paths) == 0 {
 		return nil, nil, errors.New("spec has no paths")
 	}
-	var comps struct {
-		Components struct {
-			Schemas map[string]any `json:"schemas"`
-		} `json:"components"`
-	}
-	if err := json.Unmarshal(raw, &comps); err != nil {
-		return nil, nil, fmt.Errorf("parsing spec: %w", err)
-	}
-	doc.schemas = comps.Components.Schemas
 	ops := map[string]*specOp{}
 	for path, item := range doc.Paths {
 		for _, m := range specMethods {
@@ -128,17 +123,14 @@ func parseSpec(raw []byte) (*specDoc, map[string]*specOp, error) {
 			if err := json.Unmarshal(rawOp, &op); err != nil {
 				return nil, nil, fmt.Errorf("parsing %s %s: %w", strings.ToUpper(m), path, err)
 			}
-			if err := json.Unmarshal(rawOp, &op.raw); err != nil {
-				return nil, nil, fmt.Errorf("parsing %s %s: %w", strings.ToUpper(m), path, err)
-			}
 			ops[strings.ToUpper(m)+" "+path] = &op
 		}
 	}
 	return &doc, ops, nil
 }
 
-// bodyFields returns the top-level JSON properties of an operation's request
-// body, or nil if it documents no JSON or multipart body.
+// bodyFields returns the top-level properties of an operation's request body,
+// or nil if it documents no JSON or multipart body.
 func (doc *specDoc) bodyFields(op *specOp) map[string]bool {
 	if op.RequestBody == nil {
 		return nil
@@ -150,15 +142,9 @@ func (doc *specDoc) bodyFields(op *specOp) map[string]bool {
 	if !ok {
 		return nil
 	}
-	s := c.Schema
-	if s.Ref != "" {
-		s = doc.Components.Schemas[strings.TrimPrefix(s.Ref, "#/components/schemas/")]
-	}
-	out := map[string]bool{}
-	for k := range s.Properties {
-		out[k] = true
-	}
-	return out
+	schema, _ := doc.canon(c.Schema, nil).(map[string]any)
+	props, _ := schema["properties"].(map[string]any)
+	return union(props, nil)
 }
 
 // analyzeSpec compares routes with an OpenAPI spec.
@@ -209,73 +195,38 @@ func analyzeSpec(raw []byte, routes []*route) (*specInfo, []driftIssue, error) {
 		}
 		compareShape(rt, doc.shape(op), add)
 
+		compare := func(what, hint string, spec map[string]bool, allowed []string, deny map[string]string) {
+			for _, name := range sortedKeys(spec) {
+				if _, denied := deny[name]; !denied && !slices.Contains(allowed, name) {
+					add(id, "unreviewed "+what, "%q%s", name, hint)
+				}
+			}
+			for _, name := range allowed {
+				if !spec[name] {
+					add(id, "allowed "+what+" not in spec", "%q", name)
+				}
+			}
+			for _, name := range sortedKeys(deny) {
+				if !spec[name] {
+					add(id, "denied "+what+" not in spec", "%q", name)
+				}
+			}
+		}
+
 		query := op.params("query")
-		for _, name := range sortedKeys(query) {
-			if name == "key" || name == "slug" {
-				continue
-			}
-			if _, ok := rt.query[name]; ok {
-				continue
-			}
-			if _, ok := rt.deny[name]; ok {
-				continue
-			}
-			add(id, "unreviewed query parameter", "%q: allow it with a validator or deny it with a reason", name)
-		}
-		for _, name := range sortedKeys(rt.query) {
-			if !query[name] && undocumentedQuery[name] == "" {
-				add(id, "allowed query parameter not in spec", "%q", name)
-			}
-		}
-		for _, name := range sortedKeys(rt.deny) {
-			if !query[name] {
-				add(id, "denied query parameter not in spec", "%q", name)
-			}
-		}
-
-		headers := op.params("header")
-		for _, name := range sortedKeys(headers) {
-			if _, ok := rt.headers[name]; ok {
-				continue
-			}
-			if _, ok := rt.denyHeaders[name]; ok {
-				continue
-			}
-			add(id, "unreviewed header parameter", "%q", name)
-		}
-		for _, name := range sortedKeys(rt.headers) {
-			if !headers[name] {
-				add(id, "allowed header not in spec", "%q", name)
-			}
-		}
-		for _, name := range sortedKeys(rt.denyHeaders) {
-			if !headers[name] {
-				add(id, "denied header not in spec", "%q", name)
-			}
-		}
-
+		// checkAPI handles these two for every route.
+		delete(query, "key")
+		delete(query, "slug")
+		allowed := slices.DeleteFunc(sortedKeys(rt.query), func(name string) bool {
+			return !query[name] && undocumentedQuery[name] != ""
+		})
+		compare("query parameter", ": allow it with a validator or deny it with a reason", query, allowed, rt.deny)
+		compare("header parameter", "", op.params("header"), sortedKeys(rt.headers), rt.denyHeaders)
 		if rt.bodySpec != nil {
-			fields := doc.bodyFields(op)
-			if fields == nil {
+			if fields := doc.bodyFields(op); fields != nil {
+				compare("body field", ": add it to the body struct or deny it with a reason", fields, rt.bodySpec.allowed, rt.bodySpec.deny)
+			} else {
 				add(id, "body no longer documented", "the spec has no JSON or multipart request body")
-				continue
-			}
-			for _, name := range sortedKeys(fields) {
-				if rt.bodySpec.check(name) != nil {
-					if _, denied := rt.bodySpec.deny[name]; !denied {
-						add(id, "unreviewed body field", "%q: add it to the body struct or deny it with a reason", name)
-					}
-				}
-			}
-			for _, name := range rt.bodySpec.allowed {
-				if !fields[name] {
-					add(id, "allowed body field not in spec", "%q", name)
-				}
-			}
-			for _, name := range sortedKeys(rt.bodySpec.deny) {
-				if !fields[name] {
-					add(id, "denied body field not in spec", "%q", name)
-				}
 			}
 		}
 	}
