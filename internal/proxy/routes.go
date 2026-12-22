@@ -283,9 +283,13 @@ var (
 	reWebSlug   = regexp.MustCompile(`^/s/` + slugPat + webShareTail)
 )
 
+// The web app's service worker, which SvelteKit registers on every page. It
+// merges and cancels thumbnail requests. It is the only script outside /_app.
+const webServiceWorker = "/service-worker.js"
+
 func webPathAllowed(path string, allowSlugs bool) bool {
 	switch {
-	case reWebStatic.MatchString(path), reWebApp.MatchString(path), reWebShare.MatchString(path):
+	case path == webServiceWorker, reWebStatic.MatchString(path), reWebApp.MatchString(path), reWebShare.MatchString(path):
 		return true
 	case allowSlugs && reWebSlug.MatchString(path):
 		return true

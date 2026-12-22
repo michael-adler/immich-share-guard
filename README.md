@@ -71,7 +71,7 @@ The proxy narrows what reaches Immich:
   owner's shared-link pages use it.
   `Set-Cookie` is limited to `immich_shared_link_token`.
 - **Web allowlist.** GET/HEAD only: `/share/<key>[/photos][/<assetId>]`,
-  `/_app/*`, and single-segment root files with asset extensions (`png`,
+  `/_app/*`, `/service-worker.js`, and single-segment root files with asset extensions (`png`,
   `ico`, `svg`, `json`, `css`, `txt`, `webmanifest`), which covers Immich's
   static files and files browsers request on their own. Names Immich doesn't
   have get its generic app page.

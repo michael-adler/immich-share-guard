@@ -63,6 +63,13 @@ SHARE_GUARD_FAIL_LIMIT=5
 		t.Errorf("empty trusted proxies: %v %v", opts.TrustedProxies, err)
 	}
 
+	// 0 turns these off.
+	opts, err = parseArgs(nil, []string{"SHARE_GUARD_UPSTREAM=http://immich", "SHARE_GUARD_FAIL_LIMIT=0",
+		"SHARE_GUARD_MAX_UPLOAD=0", "SHARE_GUARD_SHARE_CHECK_TTL=0", "SHARE_GUARD_SPEC_INTERVAL=0"})
+	if err != nil || opts.FailLimit != 0 || opts.MaxUpload != 0 || opts.ShareCheckTTL != 0 || opts.SpecInterval != 0 {
+		t.Errorf("zero settings: %+v %v", opts, err)
+	}
+
 	// Default .env in the current directory.
 	if err := os.WriteFile(".env", []byte("SHARE_GUARD_UPSTREAM=http://dot-env:2283\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -94,6 +101,12 @@ SHARE_GUARD_FAIL_LIMIT=5
 		{nil, []string{up, "SHARE_GUARD_TRUSTED_PROXIES=bogus"}, "", "bogus"},
 		{nil, []string{up, "SHARE_GUARD_FAIL_LIMIT=x"}, "", "invalid syntax"},
 		{nil, []string{up, "SHARE_GUARD_SHARE_CHECK_TTL=10"}, "", "SHARE_GUARD_SHARE_CHECK_TTL"},
+		{nil, []string{up, "SHARE_GUARD_FAIL_LIMIT=-1"}, "", "at least 0"},
+		{nil, []string{up, "SHARE_GUARD_SHARE_CHECK_TTL=-1m"}, "", "at least 0s"},
+		{nil, []string{up, "SHARE_GUARD_SPEC_INTERVAL=-1m"}, "", "at least 0s"},
+		{nil, []string{up, "SHARE_GUARD_MAX_UPLOAD=-1"}, "", "at least 0"},
+		{nil, []string{up, "SHARE_GUARD_MAX_BODY=0"}, "", "at least 1"},
+		{nil, []string{up, "SHARE_GUARD_MAX_SCRUB_BODY=0"}, "", "at least 1"},
 		{nil, []string{up, "SHARE_GUARD_ALLOW_SLUG=true"}, "", "unknown environment variable"},
 		{[]string{"extra"}, []string{up}, "", "unexpected arguments"},
 		{[]string{"-upstream", "http://immich"}, nil, "", "not defined"},

@@ -42,6 +42,7 @@ func TestAllowedRoutes(t *testing.T) {
 		"/share/" + testKey,
 		"/share/" + testKey + "/photos/" + testAsset,
 		"/_app/immutable/entry/start.AbCd1234.js",
+		"/service-worker.js",
 		"/favicon-32.png",
 		"/custom.css",
 		"/light_skeleton.png",

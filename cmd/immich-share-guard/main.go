@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -84,13 +85,15 @@ func settings(opts *options) []setting {
 			return err
 		}},
 		{"FAIL_LIMIT", strconv.Itoa(cfg.FailLimit), "requests refused by Immich before an IP is blocked, for 10 minutes at first and up to 160 minutes if it continues, and how many are forgiven per day (0 disables)", func(v string) (err error) {
-			cfg.FailLimit, err = strconv.Atoi(v)
-			return err
+			if cfg.FailLimit, err = strconv.Atoi(v); err != nil {
+				return err
+			}
+			return atLeast(cfg.FailLimit, 0)
 		}},
 		durationSetting("SHARE_CHECK_TTL", "how long a successful share check is cached (0 checks every request)", &cfg.ShareCheckTTL),
-		int64Setting("MAX_BODY", "maximum validated request body size in bytes", &cfg.MaxBody),
-		int64Setting("MAX_SCRUB_BODY", "maximum size in bytes of a JSON response that is rewritten", &cfg.MaxScrubBody),
-		int64Setting("MAX_UPLOAD", "maximum size in bytes of an uploaded file (0: no limit)", &cfg.MaxUpload),
+		int64Setting("MAX_BODY", "maximum validated request body size in bytes", &cfg.MaxBody, 1),
+		int64Setting("MAX_SCRUB_BODY", "maximum size in bytes of a JSON response that is rewritten", &cfg.MaxScrubBody, 1),
+		int64Setting("MAX_UPLOAD", "maximum size in bytes of an uploaded file (0: no limit)", &cfg.MaxUpload, 0),
 		durationSetting("SPEC_INTERVAL", "how often to fetch the upstream spec again to detect an Immich upgrade (0 checks only at startup)", &cfg.SpecInterval),
 	}
 }
@@ -102,17 +105,29 @@ func boolSetting(name, usage string, p *bool) setting {
 	}}
 }
 
-func int64Setting(name, usage string, p *int64) setting {
+// atLeast returns an error if v is less than least.
+func atLeast[T cmp.Ordered](v, least T) error {
+	if v < least {
+		return fmt.Errorf("must be at least %v", least)
+	}
+	return nil
+}
+
+func int64Setting(name, usage string, p *int64, least int64) setting {
 	return setting{name, strconv.FormatInt(*p, 10), usage, func(v string) (err error) {
-		*p, err = strconv.ParseInt(v, 10, 64)
-		return err
+		if *p, err = strconv.ParseInt(v, 10, 64); err != nil {
+			return err
+		}
+		return atLeast(*p, least)
 	}}
 }
 
 func durationSetting(name, usage string, p *time.Duration) setting {
 	return setting{name, p.String(), usage, func(v string) (err error) {
-		*p, err = time.ParseDuration(v)
-		return err
+		if *p, err = time.ParseDuration(v); err != nil {
+			return err
+		}
+		return atLeast(*p, 0)
 	}}
 }
 
