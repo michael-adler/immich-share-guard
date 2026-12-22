@@ -168,8 +168,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// Only API rejections count: that's where keys, IDs, and
 			// passwords can be guessed. Browsers routinely probe web paths
 			// that don't exist, such as /apple-touch-icon.png. (Immich's own
-			// 404s for share pages are counted in modifyResponse.)
-			if info.api {
+			// 404s for share pages are counted in modifyResponse.) Bodies that
+			// are too large don't count either, so a visitor uploading a few
+			// large videos isn't locked out.
+			if info.api && v.status != http.StatusRequestEntityTooLarge {
 				p.limiter.fail(info.ip)
 			}
 			writeError(w, v.status)
@@ -293,6 +295,11 @@ func (p *Proxy) checkAPI(r *http.Request, info *reqInfo) verdict {
 	if !rt.public && q.Get("key") == "" && q.Get("slug") == "" {
 		return reject(http.StatusUnauthorized, "missing share key")
 	}
+	for _, name := range sortedKeys(rt.denyHeaders) {
+		if len(r.Header.Values(name)) > 0 {
+			return reject(http.StatusBadRequest, "header "+name+" not allowed: "+rt.denyHeaders[name])
+		}
+	}
 	for _, name := range sortedKeys(rt.headers) {
 		if vs := r.Header.Values(name); len(vs) > 1 || (len(vs) == 1 && !rt.headers[name](vs[0])) {
 			return drifted(http.StatusBadRequest, "invalid header "+name)
@@ -304,12 +311,9 @@ func (p *Proxy) checkAPI(r *http.Request, info *reqInfo) verdict {
 		if hasBody(r) {
 			return reject(http.StatusBadRequest, "unexpected body")
 		}
-	case bodyStream:
-		if mediaType(r.Header.Get("Content-Type")) != rt.mediaReq {
-			return reject(http.StatusUnsupportedMediaType, "content type must be "+rt.mediaReq)
-		}
-		if r.Header.Get("Content-Encoding") != "" {
-			return reject(http.StatusUnsupportedMediaType, "encoded request body")
+	case bodyUpload:
+		if v := p.canonUpload(r); v.status != 0 {
+			return v
 		}
 	case bodyCanon:
 		if v := p.canonBody(r, rt); v.status != 0 {
@@ -363,11 +367,7 @@ func (p *Proxy) canonBody(r *http.Request, rt *route) verdict {
 	canon, ct, err := rt.bodyFn(raw, r.Header.Get("Content-Type"))
 	if err != nil {
 		setBody(r, raw, r.Header.Get("Content-Type"))
-		var fe *fieldError
-		if errors.As(err, &fe) && fe.reason == "" {
-			return drifted(http.StatusBadRequest, "invalid body: "+err.Error())
-		}
-		return reject(http.StatusBadRequest, "invalid body: "+err.Error())
+		return rejectBody("body", err)
 	}
 	setBody(r, canon, ct)
 	return allow
@@ -574,6 +574,22 @@ func (p *Proxy) errorHandler(w http.ResponseWriter, r *http.Request, err error) 
 		// The client went away, e.g. it scrolled past a timeline bucket or
 		// seeked in a video. Nothing to report and nobody to answer.
 		p.log.Debug("client canceled", "method", r.Method, "url", redactURL(r.URL))
+		return
+	}
+	// The transport returns errors from reading the request body unchanged.
+	var ue *uploadError
+	if errors.As(err, &ue) {
+		status := http.StatusBadRequest
+		if errors.Is(ue, errUploadTooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		attrs := []any{"status", status, "reason", ue, "ip", p.clientIP(r), "url", redactURL(r.URL)}
+		if isFieldDrift(ue) {
+			p.log.Warn(driftMsg+": upload cut off", attrs...)
+		} else {
+			p.log.Info("upload cut off", attrs...)
+		}
+		writeError(w, status)
 		return
 	}
 	p.log.Error("upstream error", "method", r.Method, "url", redactURL(r.URL), "err", err)

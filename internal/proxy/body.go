@@ -7,11 +7,13 @@ package proxy
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
+	"net/http"
 	"net/url"
 	"reflect"
 	"sort"
@@ -30,17 +32,32 @@ type bodyPolicy struct {
 	deny    map[string]string
 }
 
-// fieldError reports a body field that isn't allowed. An empty reason means
-// the field is unknown, which suggests an Immich API change.
+// fieldError reports a body field that isn't allowed, or one that is missing
+// or misplaced. An empty reason means the web UI may have caused it, which
+// suggests an Immich API change.
 type fieldError struct {
 	field, reason string
+	problem       string // without a reason: what is wrong, "unknown" if empty
 }
 
 func (e *fieldError) Error() string {
 	if e.reason == "" {
-		return "unknown field " + strconv.Quote(truncate(e.field, 40))
+		return cmp.Or(e.problem, "unknown") + " field " + strconv.Quote(truncate(e.field, 40))
 	}
 	return "field " + strconv.Quote(e.field) + " not allowed: " + e.reason
+}
+
+// isFieldDrift reports whether a body error suggests an Immich API change.
+func isFieldDrift(err error) bool {
+	var fe *fieldError
+	return errors.As(err, &fe) && fe.reason == ""
+}
+
+// rejectBody returns the verdict for a body that failed validation.
+func rejectBody(what string, err error) verdict {
+	v := reject(http.StatusBadRequest, "invalid "+what+": "+err.Error())
+	v.drift = isFieldDrift(err)
+	return v
 }
 
 func (p *bodyPolicy) check(field string) error {

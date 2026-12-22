@@ -41,10 +41,10 @@ var (
 	// The web UI uses the asset thumbhash (base64) as a cache-busting "c" parameter.
 	vCacheKey = re(`^[A-Za-z0-9+/=_.:-]{1,128}$`)
 	// HLS segment file names. No leading dot, so no "..".
-	vSegment  = re(`^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$`)
-	vChecksum = re(`^[A-Za-z0-9+/=]{1,128}$`)
+	vSegment = re(`^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$`)
 	// Share keys are 50 random bytes, base64url (67 chars) or hex (100 chars).
 	vShareKey = re(`^[A-Za-z0-9_-]{16,128}$`)
+	vDateTime = re(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$`)
 	vSlug     = re(`^[A-Za-z0-9_.~-]{1,128}$`)
 	// Any single path segment. Used only for spec routes the proxy doesn't
 	// serve, to classify blocked requests.
@@ -85,7 +85,7 @@ type bodyKind int
 const (
 	bodyNone   bodyKind = iota // request must not have a body
 	bodyCanon                  // body is parsed, validated, and re-encoded by bodyFn
-	bodyStream                 // body is streamed through unvalidated (uploads only)
+	bodyUpload                 // fields are validated, the file is streamed (see upload.go)
 )
 
 // bodyFn validates a raw request body and returns the canonical body and
@@ -112,12 +112,13 @@ type route struct {
 	query    map[string]validator
 	deny     map[string]string
 	required []string
-	headers  map[string]validator // header parameters, validated when present
+	// Header parameters are treated the same way.
+	headers     map[string]validator // validated when present
+	denyHeaders map[string]string
 
 	body     bodyKind
 	bodyFn   bodyFn
-	bodySpec *bodyPolicy // field decisions, for bodyCanon routes
-	mediaReq string      // required media type, for bodyStream routes
+	bodySpec *bodyPolicy // field decisions, for routes with a body
 }
 
 // id returns the route's key in the OpenAPI spec, e.g. "GET /assets/{id}".
@@ -228,8 +229,10 @@ func buildRoutes(cfg Config) []*route {
 	}
 	if cfg.AllowUpload {
 		rs = append(rs, &route{method: http.MethodPost, pattern: "assets",
-			body: bodyStream, mediaReq: "multipart/form-data",
-			headers: map[string]validator{"X-Immich-Checksum": vChecksum}})
+			body: bodyUpload, bodySpec: &uploadPolicy,
+			denyHeaders: map[string]string{
+				"X-Immich-Checksum": "would reveal whether the owner has a file, even one outside the share",
+			}})
 	}
 	for _, rt := range rs {
 		rt.compile(false)

@@ -139,12 +139,15 @@ func parseSpec(raw []byte) (*specDoc, map[string]*specOp, error) {
 }
 
 // bodyFields returns the top-level JSON properties of an operation's request
-// body, or nil if it documents no JSON body.
+// body, or nil if it documents no JSON or multipart body.
 func (doc *specDoc) bodyFields(op *specOp) map[string]bool {
 	if op.RequestBody == nil {
 		return nil
 	}
 	c, ok := op.RequestBody.Content["application/json"]
+	if !ok {
+		c, ok = op.RequestBody.Content["multipart/form-data"]
+	}
 	if !ok {
 		return nil
 	}
@@ -242,20 +245,29 @@ func analyzeSpec(raw []byte, routes []*route) (*specInfo, []driftIssue, error) {
 
 		headers := op.params("header")
 		for _, name := range sortedKeys(headers) {
-			if _, ok := rt.headers[name]; !ok {
-				add(id, "unreviewed header parameter", "%q", name)
+			if _, ok := rt.headers[name]; ok {
+				continue
 			}
+			if _, ok := rt.denyHeaders[name]; ok {
+				continue
+			}
+			add(id, "unreviewed header parameter", "%q", name)
 		}
 		for _, name := range sortedKeys(rt.headers) {
 			if !headers[name] {
 				add(id, "allowed header not in spec", "%q", name)
 			}
 		}
+		for _, name := range sortedKeys(rt.denyHeaders) {
+			if !headers[name] {
+				add(id, "denied header not in spec", "%q", name)
+			}
+		}
 
 		if rt.bodySpec != nil {
 			fields := doc.bodyFields(op)
 			if fields == nil {
-				add(id, "body no longer documented", "the spec has no JSON request body")
+				add(id, "body no longer documented", "the spec has no JSON or multipart request body")
 				continue
 			}
 			for _, name := range sortedKeys(fields) {

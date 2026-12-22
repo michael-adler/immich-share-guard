@@ -9,6 +9,7 @@ The proxy itself. `cmd/immich-share-guard` reads the settings, builds a
 | `proxy.go` | Request handling, credential stripping, response rewriting |
 | `routes.go` | The allowlist: routes, parameters and validators |
 | `body.go` | Request body validation and re-encoding |
+| `upload.go` | Upload validation and re-encoding |
 | `sharecheck.go` | Share key and password check |
 | `scrub.go` | Removal of server paths from JSON responses |
 | `ratelimit.go` | Per-IP failure limit |
