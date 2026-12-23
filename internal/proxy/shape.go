@@ -145,21 +145,6 @@ func (doc *specDoc) shape(op *specOp) map[string]any {
 	return out
 }
 
-// buildShape records the shape of the allowlisted routes in a spec.
-func buildShape(raw []byte, routes []*route) (*apiShape, error) {
-	doc, ops, err := parseSpec(raw)
-	if err != nil {
-		return nil, err
-	}
-	s := &apiShape{Version: doc.Info.Version, Routes: map[string]map[string]any{}}
-	for _, rt := range routes {
-		if op, ok := ops[rt.id()]; ok {
-			s.Routes[rt.id()] = doc.shape(op)
-		}
-	}
-	return s, nil
-}
-
 // compareShape reports differences between a route's shape in the upstream
 // spec and the reviewed one. Parameters and body fields that were added
 // or removed are left out where the name checks in analyzeSpec report them.

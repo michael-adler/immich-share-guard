@@ -376,11 +376,11 @@ const (
 	smallBody = 64 << 10
 	// Larger bodies that one client may send at once, because each is held in
 	// memory until it has been checked.
-	maxLargeBodies = 8
+	maxLargeBodies = 2
 )
 
-// clientSlots limits what each client does at the same time. Larger IPv6
-// networks have limits too (see v6Scopes). It is safe for concurrent use.
+// clientSlots limits what each client (see clientNetwork) does at the same time.
+// It is safe for concurrent use.
 type clientSlots struct {
 	limit int
 	mu    sync.Mutex
@@ -394,26 +394,21 @@ func newClientSlots(limit int) *clientSlots {
 // acquire takes a slot and reports whether there was one. If so, the caller
 // must release it.
 func (c *clientSlots) acquire(ip string) bool {
+	client := clientNetwork(ip)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	scopes := scopesOf(ip, c.limit)
-	for _, s := range scopes {
-		if c.used[s.key] >= s.limit {
-			return false
-		}
+	if c.used[client] >= c.limit {
+		return false
 	}
-	for _, s := range scopes {
-		c.used[s.key]++
-	}
+	c.used[client]++
 	return true
 }
 
 func (c *clientSlots) release(ip string) {
+	client := clientNetwork(ip)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, s := range scopesOf(ip, c.limit) {
-		if c.used[s.key]--; c.used[s.key] <= 0 {
-			delete(c.used, s.key)
-		}
+	if c.used[client]--; c.used[client] <= 0 {
+		delete(c.used, client)
 	}
 }

@@ -15,7 +15,6 @@ type Config struct {
 	AllowSlugs     bool          // allow custom-URL shares (/s/<slug>)
 	AllowUpload    bool          // allow uploads to shares that permit them
 	TrustedProxies []*net.IPNet  // peers whose X-Forwarded-* headers are trusted
-	FailLimit      int           // requests per IP refused by Immich before it is blocked (0 disables)
 	ShareCheckTTL  time.Duration // cache lifetime of share password checks
 	MaxBody        int64         // validated request bodies
 	MaxScrubBody   int64         // rewritten JSON responses
@@ -30,9 +29,8 @@ func DefaultConfig() Config {
 			{IP: net.IPv4(127, 0, 0, 1).To4(), Mask: net.CIDRMask(32, 32)},
 			{IP: net.IPv6loopback, Mask: net.CIDRMask(128, 128)},
 		},
-		FailLimit:     30,
 		ShareCheckTTL: time.Minute,
-		MaxBody:       8 << 20,
+		MaxBody:       1 << 20,
 		MaxScrubBody:  64 << 20,
 		MaxUpload:     10 << 30,
 		SpecInterval:  15 * time.Minute,

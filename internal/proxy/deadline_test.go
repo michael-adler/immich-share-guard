@@ -254,18 +254,17 @@ func TestStalledReader(t *testing.T) {
 	}
 }
 
-// Logins whose bodies arrive slowly are cut off, and meanwhile don't use up the
-// failure limit for others behind the same IP.
+// Logins whose bodies arrive slowly are cut off, and meanwhile don't take the
+// turns of others who log in to the same share.
 func TestSlowLogins(t *testing.T) {
-	const limit = 3
 	up := newUpstream(t)
-	p := newTestProxy(t, up, func(c *Config) { c.FailLimit = limit })
+	p := newTestProxy(t, up, nil)
 	p.timeouts = timeouts{idle: time.Hour, login: time.Second, refuse: 100 * time.Millisecond}
 	srv := httptest.NewServer(p)
 	defer srv.Close()
 	start := time.Now()
 	var conns []net.Conn
-	for range 2 * limit {
+	for range 2 * guessPace.attempts {
 		c, err := net.Dial("tcp", srv.Listener.Addr().String())
 		if err != nil {
 			t.Fatal(err)
@@ -284,13 +283,13 @@ func TestSlowLogins(t *testing.T) {
 		}()
 	}
 	time.Sleep(200 * time.Millisecond)
-	resp, err := srv.Client().Get(srv.URL + "/share/" + testKey)
+	resp, err := srv.Client().Post(srv.URL+"/api/shared-links/login?key="+testKey, typeJSON, strings.NewReader(`{"password":"x"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
-		t.Errorf("visit during slow logins: got %d, want 200", resp.StatusCode)
+		t.Errorf("login during slow ones: got %d, want 200", resp.StatusCode)
 	}
 	for _, c := range conns {
 		resp, err := http.ReadResponse(bufio.NewReader(c), nil)

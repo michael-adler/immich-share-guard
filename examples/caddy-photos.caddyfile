@@ -44,6 +44,20 @@ photos.example.com {
 	# Enable it once HTTPS works.
 	#header Strict-Transport-Security "max-age=31536000"
 
+	# Caddy has no access log by default. To add one, uncomment this. It leaves
+	# out URLs and Referer headers, because they contain share keys and custom
+	# URLs, and anyone who can read those can open the shares.
+	# immich-share-guard -v logs requests with the keys shortened.
+	#log {
+	#	format filter {
+	#		wrap json
+	#		fields {
+	#			request>uri delete
+	#			request>headers>Referer delete
+	#		}
+	#	}
+	#}
+
 	# immich-share-guard sends JSON API responses uncompressed because it
 	# rewrites them, so compress them here. The default types include JSON,
 	# HTML, CSS, JavaScript and SVG. Responses that are already compressed are

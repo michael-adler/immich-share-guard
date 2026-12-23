@@ -1,6 +1,6 @@
-// Limit on log messages that any client can cause. Requests the proxy refuses
-// by itself don't count as failures (see Proxy.fail), so a client can send
-// them forever, and without a limit their log messages could fill the disk.
+// Limit on log messages that any client can cause. Clients can send requests
+// that are refused forever, and without a limit their log messages could fill
+// the disk.
 // Messages over the limit are logged at debug level instead of being dropped.
 
 package proxy
@@ -14,9 +14,8 @@ import (
 
 const (
 	logWindow = time.Minute
-	// Messages per client (an IP, or an IPv6 /64) in each window. An IPv6 /56
-	// and /48 get more (see v6Scopes), but still only part of the total, so one
-	// client can't hide the messages about all others.
+	// Messages per client (see clientNetwork) in each window. It is only part of
+	// the total, so one client can't hide the messages about all others.
 	maxClientLogs = 30
 	// Messages of one kind from all clients in each window. It also bounds the
 	// memory used.
@@ -46,28 +45,19 @@ func newLogLimiter() *logLimiter {
 // allow counts a message caused by ip and reports whether it is within the
 // limits. last is true for the final one before a limit is reached.
 func (l *logLimiter) allow(ip string) (ok, last bool) {
-	scopes := scopesOf(ip, maxClientLogs)
+	client := clientNetwork(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if now := l.now(); now.Sub(l.start) >= logWindow {
 		l.start, l.total = now, 0
 		clear(l.clients)
 	}
-	if l.total >= maxTotalLogs {
+	if l.total >= maxTotalLogs || l.clients[client] >= maxClientLogs {
 		return false, false
 	}
-	for _, s := range scopes {
-		if l.clients[s.key] >= s.limit {
-			return false, false
-		}
-	}
 	l.total++
-	last = l.total == maxTotalLogs
-	for _, s := range scopes {
-		l.clients[s.key]++
-		last = last || l.clients[s.key] == s.limit
-	}
-	return true, last
+	l.clients[client]++
+	return true, l.total == maxTotalLogs || l.clients[client] == maxClientLogs
 }
 
 // logLimited logs a message caused by a client's request, at debug level if

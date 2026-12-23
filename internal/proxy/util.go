@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"net"
 	"slices"
 )
 
@@ -43,4 +44,18 @@ func readLimited(r io.Reader, limit int64) (data []byte, tooLarge bool, err erro
 	}
 	data, err = io.ReadAll(io.LimitReader(r, n))
 	return data, int64(len(data)) > limit, err
+}
+
+// clientNetwork returns what identifies a client when requests are shared out
+// fairly or counted: its IPv4 address, or its IPv6 /56, which many ISPs assign to
+// one home. Some people have a whole /48, and so count as up to 256 clients, but
+// a /48 can also hold many customers of an ISP. Many people can be behind an
+// IPv4 address too, so nobody is refused lastingly because of this.
+func clientNetwork(ip string) string {
+	parsed := net.ParseIP(ip)
+	if parsed == nil || parsed.To4() != nil {
+		return ip
+	}
+	mask := net.CIDRMask(56, 128)
+	return (&net.IPNet{IP: parsed.Mask(mask), Mask: mask}).String()
 }

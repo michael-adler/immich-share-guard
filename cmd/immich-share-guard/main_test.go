@@ -28,9 +28,9 @@ SHARE_GUARD_UPSTREAM=http://immich:2283/
 export SHARE_GUARD_MODE="log"
 SHARE_GUARD_TRUSTED_PROXIES='10.0.0.1, fd00::/8'  # the front end
 SHARE_GUARD_SPEC_INTERVAL=1h # comment
-SHARE_GUARD_FAIL_LIMIT=5
+SHARE_GUARD_SHARE_CHECK_TTL=5s
 `)
-	opts, err := parseArgs([]string{"-env", path, "-v"}, []string{"SHARE_GUARD_FAIL_LIMIT=7", "HOME=/"})
+	opts, err := parseArgs([]string{"-env", path, "-v"}, []string{"SHARE_GUARD_SHARE_CHECK_TTL=7s", "HOME=/"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,8 +38,8 @@ SHARE_GUARD_FAIL_LIMIT=5
 		!opts.verbose || opts.envFile != path {
 		t.Errorf("got %+v", opts)
 	}
-	if opts.FailLimit != 7 {
-		t.Errorf("environment should override file: fail limit %d", opts.FailLimit)
+	if opts.ShareCheckTTL != 7*time.Second {
+		t.Errorf("environment should override file: share check TTL %v", opts.ShareCheckTTL)
 	}
 	if got := formatNets(opts.TrustedProxies); got != "10.0.0.1/32,fd00::/8" {
 		t.Errorf("trusted proxies %s", got)
@@ -53,7 +53,7 @@ SHARE_GUARD_FAIL_LIMIT=5
 	if got := formatNets(opts.TrustedProxies); got != "127.0.0.1/32,::1/128" {
 		t.Errorf("default trusted proxies %s", got)
 	}
-	if opts.FailLimit != 30 || opts.listen != "127.0.0.1:2284" || opts.LogOnly || opts.envFile != "" {
+	if opts.ShareCheckTTL != time.Minute || opts.listen != "127.0.0.1:2284" || opts.LogOnly || opts.envFile != "" {
 		t.Errorf("defaults %+v", opts)
 	}
 
@@ -64,9 +64,8 @@ SHARE_GUARD_FAIL_LIMIT=5
 	}
 
 	// 0 turns these off.
-	opts, err = parseArgs(nil, []string{"SHARE_GUARD_UPSTREAM=http://immich", "SHARE_GUARD_FAIL_LIMIT=0",
-		"SHARE_GUARD_MAX_UPLOAD=0", "SHARE_GUARD_SHARE_CHECK_TTL=0", "SHARE_GUARD_SPEC_INTERVAL=0"})
-	if err != nil || opts.FailLimit != 0 || opts.MaxUpload != 0 || opts.ShareCheckTTL != 0 || opts.SpecInterval != 0 {
+	opts, err = parseArgs(nil, []string{"SHARE_GUARD_UPSTREAM=http://immich", "SHARE_GUARD_MAX_UPLOAD=0", "SHARE_GUARD_SHARE_CHECK_TTL=0", "SHARE_GUARD_SPEC_INTERVAL=0"})
+	if err != nil || opts.MaxUpload != 0 || opts.ShareCheckTTL != 0 || opts.SpecInterval != 0 {
 		t.Errorf("zero settings: %+v %v", opts, err)
 	}
 
@@ -99,9 +98,8 @@ SHARE_GUARD_FAIL_LIMIT=5
 		{nil, []string{"SHARE_GUARD_UPSTREAM=http://immich/api"}, "", "path or query"},
 		{nil, []string{up, "SHARE_GUARD_MODE=off"}, "", "SHARE_GUARD_MODE"},
 		{nil, []string{up, "SHARE_GUARD_TRUSTED_PROXIES=bogus"}, "", "bogus"},
-		{nil, []string{up, "SHARE_GUARD_FAIL_LIMIT=x"}, "", "invalid syntax"},
+		{nil, []string{up, "SHARE_GUARD_MAX_BODY=x"}, "", "invalid syntax"},
 		{nil, []string{up, "SHARE_GUARD_SHARE_CHECK_TTL=10"}, "", "SHARE_GUARD_SHARE_CHECK_TTL"},
-		{nil, []string{up, "SHARE_GUARD_FAIL_LIMIT=-1"}, "", "at least 0"},
 		{nil, []string{up, "SHARE_GUARD_SHARE_CHECK_TTL=-1m"}, "", "at least 0s"},
 		{nil, []string{up, "SHARE_GUARD_SPEC_INTERVAL=-1m"}, "", "at least 0s"},
 		{nil, []string{up, "SHARE_GUARD_MAX_UPLOAD=-1"}, "", "at least 0"},

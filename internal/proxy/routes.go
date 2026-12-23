@@ -5,6 +5,8 @@
 package proxy
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -45,7 +47,6 @@ var (
 	// HLS segment file names. No leading dot, so no "..".
 	vSegment  = re(`^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$`)
 	vShareKey = re(`^` + shareKeyPat + `$`)
-	vHex      = re(`^[0-9a-fA-F]+$`)
 	vDateTime = re(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$`)
 	vSlug     = re(`^` + slugPat + `$`)
 	// Any single path segment. Used only for spec routes the proxy doesn't
@@ -98,16 +99,15 @@ type bodyFn func(raw []byte, contentType string) (canon []byte, canonType string
 type access int
 
 const (
-	// accessShare requires a share key that passes the shared-links/me check
-	// (see sharecheck.go). It is the zero value, so it applies unless a route
-	// says otherwise.
+	// accessShare requires a share whose content is accessible with the
+	// visitor's share cookie (see sharecheck.go). It is the zero value, so it
+	// applies unless a route says otherwise.
 	accessShare access = iota
-	// accessLogin requires a share key, but skips that check, because Immich
-	// checks the password in the request itself.
+	// accessLogin requires a share that exists. Immich checks the password in
+	// the request, so it waits for a turn at the share's gate (see gate.go).
 	accessLogin
-	// accessCookie is the same for a route on which Immich checks the share
-	// cookie, so that a denial means every token in it was wrong.
-	accessCookie
+	// accessKnown requires a share that exists. Immich checks the share cookie.
+	accessKnown
 	// accessPublic requires no share key.
 	accessPublic
 )
@@ -220,7 +220,7 @@ func buildRoutes(cfg Config) []*route {
 		// Loaded at startup since Immich 3.4 (the route exists since 3.2).
 		{method: http.MethodGet, pattern: "public/config", access: accessPublic},
 
-		{method: http.MethodGet, pattern: "shared-links/me", access: accessCookie},
+		{method: http.MethodGet, pattern: "shared-links/me", access: accessKnown},
 		{method: http.MethodPost, pattern: "shared-links/login", access: accessLogin,
 			body: bodyCanon, bodyFn: canonLogin, bodySpec: &loginPolicy, maxBody: maxLoginBody},
 
@@ -271,11 +271,20 @@ func matchRoute(routes []*route, method, rel string) *route {
 	return nil
 }
 
+// Bytes in a share key.
+const shareKeyBytes = 50
+
 // canonShareKey returns the one spelling used for a share key. Immich decodes a
-// key of 100 characters as hex, where the case doesn't matter.
+// key of 100 characters as hex, and any other as base64url, where the last
+// character has unused bits. Several spellings would each get a gate for the
+// share's password. A key of the wrong length isn't valid, and is unchanged.
 func canonShareKey(key string) string {
-	if len(key) == 100 && vHex(key) {
-		return strings.ToLower(key)
+	decode := base64.RawURLEncoding.DecodeString
+	if len(key) == 2*shareKeyBytes {
+		decode = hex.DecodeString
+	}
+	if b, err := decode(key); err == nil && len(b) == shareKeyBytes {
+		return base64.RawURLEncoding.EncodeToString(b)
 	}
 	return key
 }

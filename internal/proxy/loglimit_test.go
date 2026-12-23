@@ -131,7 +131,7 @@ func TestLogLimitPerNetwork(t *testing.T) {
 	up := newUpstream(t)
 	p, log := newLoggedProxy(t, up, nil)
 	flood := func(target string) {
-		for i := range 200 { // a /56 has 256 /64s
+		for i := range 50 {
 			for range maxClientLogs {
 				r := get(target)
 				r.RemoteAddr = fmt.Sprintf("[2001:db8:0:%x::1]:1", i)
@@ -143,7 +143,7 @@ func TestLogLimitPerNetwork(t *testing.T) {
 	flood("/nope")
 	flood(unknown)
 	for what, msg := range map[string]string{"/nope": "level=INFO msg=blocked", unknown: `level=WARN msg="possible Immich API change`} {
-		if n, want := strings.Count(log.String(), msg), 4*maxClientLogs; n != want {
+		if n, want := strings.Count(log.String(), msg), maxClientLogs; n != want {
 			t.Errorf("%s: %d messages from one /56, want %d", what, n, want)
 		}
 	}

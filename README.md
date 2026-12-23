@@ -3,7 +3,7 @@
 A small reverse proxy that exposes [Immich](https://immich.app/) shared links to
 the public using Immich's own web UI, while keeping the rest of Immich unreachable.
 
-It holds no API key and no state. A visitor's share key is the only
+It holds no API key and stores nothing on disk. A visitor's share key is the only
 credential, and Immich already restricts share-key requests to a small set of
 routes.
 
@@ -36,18 +36,19 @@ The proxy narrows what reaches Immich:
   content is reachable without the password. Before forwarding any content
   request, the proxy asks Immich `GET shared-links/me` with the same key and
   share cookie and forwards only on 200. This also covers expired and deleted
-  links. The key is checked without the cookie first, and with it only if
-  that fails, so varying the cookie can't force extra checks on a share
-  without a password. Successful checks are cached for
-  `SHARE_GUARD_SHARE_CHECK_TTL` (default 1m), failures for at most 10s, and
-  concurrent checks for the same key and cookie are merged into one.
+  links. Before that, and before anything else that names a share is forwarded,
+  it asks for the share's page, which shows whether the key or slug exists.
+  Successful checks are cached for `SHARE_GUARD_SHARE_CHECK_TTL` (default 1m),
+  failures for at most 10s, and concurrent checks of the same thing are merged
+  into one.
 - **Credentials stripped.** `Authorization`, `x-api-key`,
   `x-immich-user-token`, `x-immich-session-token`, the share-key headers, the
   `apiKey` and `sessionKey` query parameters, and every cookie except
   `immich_shared_link_token` are always removed, even in log-only mode, and so are
   HTTP trailers. This
   matters because Immich falls back to session or API-key auth when no share
-  key is present.
+  key is present. The proxy signs that remaining cookie when Immich sets it, and
+  removes it if the signature is missing or wrong (see below).
 - **Canonical requests.** Query strings are re-encoded after validation.
   JSON and form bodies (`download/info`, `download/archive`,
   `shared-links/login`) are parsed with exact field names, and re-encoded, so
@@ -55,7 +56,7 @@ The proxy narrows what reaches Immich:
   share check has passed, except for the small login body, and a client that
   sends nothing for a minute in the middle of one is disconnected. So is one
   that stops receiving a response for 5 minutes. A login body must arrive within
-  10 seconds. One client can send only 8 bodies over 64 KB at once, not counting
+  10 seconds. One client can send only 2 bodies over 64 KB at once, not counting
   uploads. Repeated asset IDs in a download are removed, because Immich would
   add the file to the archive again for each one.
 - **Uploads checked.** With `SHARE_GUARD_ALLOW_UPLOAD`, only the form fields
@@ -83,51 +84,65 @@ The proxy narrows what reaches Immich:
   `ico`, `svg`, `json`, `css`, `txt`, `webmanifest`), which covers Immich's
   static files and files browsers request on their own. Names Immich doesn't
   have get its generic app page.
-- **Rate limiting.** A client IP (IPv6: a /64) is blocked after
-  `SHARE_GUARD_FAIL_LIMIT` failures (default 30): share checks Immich denies,
-  upstream 400/401/403 on API routes, and Immich's 404 for an invalid key or
-  slug on a share page (`/share/<key>`, `/s/<slug>`). An IPv6 /56 is also
-  blocked after 4 times as many failures in total, and a /48 after 16 times as
-  many, because one person can have a whole /48. The first block lasts 10
-  minutes, and each further one twice as long, up to 160 minutes. Each 160
-  minutes without a block undoes one doubling. Failures are forgiven steadily,
-  at the limit per day, so guesses paced to stay under the limit are caught too.
-  This slows guessing of keys, slugs, IDs, and share passwords: with the
-  default, one IP gets at most about 390 guesses on the first day and 270 on
-  each later day, and one IPv6 /48 at most 16 times as many.
+- **Slow guessing, no blocking.** Only two things can be guessed: the password
+  of a share, by someone who has its link, and slugs, if they are allowed. Share
+  keys are 50 random bytes, and asset and album IDs are random UUIDs that Immich
+  checks against the share. So the proxy slows down guesses of passwords and
+  slugs, and never blocks a visitor or an address.
 
-  Requests the proxy refuses without asking Immich don't count. They test no
-  key, slug, ID, or password, and ordinary visitors can cause many of them, for
-  example after an Immich API change. Requests that test a key, slug, or share
-  password also count while Immich is answering, so a burst of concurrent
-  guesses can't exceed the limit. A client close to the limit may therefore
-  briefly get a 429 for a valid request. Visitors behind one address share its
-  limit. Counts and blocks are kept in memory, so a restart clears them. Blocks
-  are logged at WARN as `client blocked`.
+  Each share allows 5 login attempts, and one comes back every 10 seconds. A
+  login takes one, and gives it back unless the password was wrong. So correct
+  passwords are free, and many guests can log in at the same time. Once wrong
+  passwords have used up the attempts, all logins to that share wait for the next
+  one. That limits guesses to about 8640 per day for each share, from however
+  many addresses they come. A share is back to normal 50 seconds after an attack.
+  A key and a custom URL of the same share count separately.
 
-  Requests that a browser marks as coming from another site's page
-  (`Sec-Fetch-Site: cross-site`) are refused on API routes, and on share pages
-  unless they open the page, as a link does. Otherwise any web page could get its
-  visitors blocked by loading bad share URLs as hidden images. As a result,
-  other sites can't embed shared photos or share pages, or link directly to a
-  photo's file. Links to share pages may use only half of the limit, because
-  another site can open many bad ones in a popup. After that, a visitor who
-  follows a link to a share from another site gets a page with a "Continue"
-  link first. A link from another site to a single photo in a share always gets
-  that page. One to a share page with extra parameters, such as those some sites
-  add for tracking, is redirected to the plain share link. Share pages are also
-  sent with `Content-Security-Policy: frame-ancestors 'self'`.
+  During an attack on a share's password, new visitors to that share have to
+  wait for their turn to log in, usually for up to 10 seconds. The next turn
+  goes to the client with the fewest wrong guesses in about a day, so guests go
+  before an attacker, even after a typo. To delay them further, the attacker
+  needs a new address for every 10 seconds. An IPv6 /56 counts as one address.
+  Guests who share an address with the attacker may have to wait longer. After
+  30 seconds a visitor gets a 429 and has to try again. Up to 1000 requests can
+  wait for each share, so filling the line takes far more addresses than the 256
+  of an IPv6 /48. Visitors who have logged in aren't affected, and neither are
+  other shares. The proxy logs `too many wrong share passwords` at WARN, at most
+  once an hour for each share. A new link ends such an attack, because the
+  attacker doesn't have it.
 
-  A key or slug that is denied again with the same cookie doesn't count again,
-  so a gallery left open when its share expires doesn't block its visitor.
+  **Choose good share passwords.** At this rate, a random password of six
+  lowercase letters and digits lasts for centuries, but one like `1234` can be
+  found within a day.
 
-  The share cookie can hold many tokens, one for each password share a visitor
-  has unlocked, and Immich accepts any match. Each token in a denied cookie
-  therefore counts as a failure, though not again each time it is sent. A
-  cookie with more uncounted tokens than the client has failures left isn't
-  forwarded, and the client is blocked. So a visitor with more password shares
-  unlocked at once than the limit is locked out. A share cookie that isn't a
-  plain token list is removed.
+  Slugs work the same way, but with one limit for all of them, because each guess
+  is a different slug. While someone guesses slugs, first visits to custom URLs
+  have to wait, even if the slug exists. Otherwise a fast answer would confirm a
+  guess. A wrong slug counts only once in 10 minutes, so people who open a few
+  expired links don't use up the attempts. The proxy logs `too many unknown
+  slugs`. A cookie (`share_guard_slug_...`) lets visitors who have opened a
+  custom URL skip the line for a day. Links with a key aren't affected. Without
+  a password, a share with a custom URL is only as private as the slug is hard
+  to guess, so prefer one like `wedding-k7f3q` to `wedding`.
+
+  There is no limit on requests that can't guess anything, such as those with
+  unknown keys. If you need protection from floods, set it up in the front end.
+
+  Immich's share cookie holds a hash of the share's ID and password, so someone
+  who knows the ID could guess passwords by making up cookies. With the
+  signature, the login is the only way to test a password. The signing key and
+  all counts are only in memory. After a restart of the proxy, visitors have to
+  enter share passwords again, which Immich's cookie requires daily anyway.
+
+- **Other sites kept out.** API requests that a browser marks as coming from
+  another site's page (`Sec-Fetch-Site: cross-site`) are refused, so that other
+  sites can't use their visitors' browsers to guess passwords. As a result, they
+  can't embed shared photos or link directly to a photo's file. Links to share
+  pages work, but other uses of pages by other sites, such as in an image or a
+  prefetch, are refused, so that they can't use up the attempts at slugs. Share
+  pages are sent with
+  `Content-Security-Policy: frame-ancestors 'self'`, so other sites can't show
+  them in a frame.
 
 Allowed API routes (Immich 4.0.1):
 
@@ -234,9 +249,8 @@ every setting. `-h` prints them with their defaults.
 | `SHARE_GUARD_ALLOW_SLUGS` | `false` | Allow custom-URL shares (`/s/<slug>`). Slugs are guessable. |
 | `SHARE_GUARD_ALLOW_UPLOAD` | `false` | Allow uploads to shares that permit them |
 | `SHARE_GUARD_TRUSTED_PROXIES` | `127.0.0.1/32,::1/128` | Sources whose `X-Forwarded-*` headers are trusted |
-| `SHARE_GUARD_FAIL_LIMIT` | `30` | Requests refused by Immich before an IP is blocked, and how many are forgiven per day (0 disables) |
 | `SHARE_GUARD_SHARE_CHECK_TTL` | `1m` | How long a successful share check is cached (0 checks every request) |
-| `SHARE_GUARD_MAX_BODY` | 8 MiB | Largest validated request body, in bytes |
+| `SHARE_GUARD_MAX_BODY` | 1 MiB | Largest validated request body, in bytes. The default is enough to download about 26,000 photos in one zip. |
 | `SHARE_GUARD_MAX_SCRUB_BODY` | 64 MiB | Largest JSON response that is rewritten, in bytes |
 | `SHARE_GUARD_MAX_UPLOAD` | 10 GiB | Largest uploaded file, in bytes (0 for no limit) |
 | `SHARE_GUARD_SPEC_INTERVAL` | `15m` | How often to fetch the Immich spec again to detect an upgrade (0 checks only at startup) |
@@ -255,8 +269,8 @@ passwords, and stripped credentials are replaced with `<redacted>`.
 Anyone can cause log messages by sending requests the proxy refuses. So that
 they can't fill the disk, long URLs are cut short, and after 30 messages about
 refused requests from one client in a minute (3000 from all clients), the rest
-are logged only with `-v`. An IPv6 /56 gets 4 times as many as a single client,
-and a /48 16 times as many. Messages about stripped credentials, possible Immich
+are logged only with `-v`. All addresses in an IPv6 /56 count as one client,
+because many ISPs assign one to each home. Messages about stripped credentials, possible Immich
 API changes, and errors have separate limits of the same size.
 `SHARE_GUARD_MODE=log` has no such limit. Rotate the log as well, as [`docker-compose.yml`](docker-compose.yml) does.
 
@@ -277,6 +291,9 @@ needs to:
   `mod_proxy` doesn't send it on its own. Caddy does.
 - compress responses. The proxy sends JSON API responses uncompressed
   because it rewrites them.
+- keep share links out of its access log, or protect the log. URLs and
+  `Referer` headers contain share keys and slugs, and anyone who has those can
+  open the shares. The examples show how.
 - allow long pauses in large zip downloads (`ProxyTimeout` in Apache,
   `write_idle` in Caddy).
 
@@ -299,8 +316,9 @@ front ends (Apache among them) append to a value the client sent. It ignores
 those headers from anyone not in `SHARE_GUARD_TRUSTED_PROXIES`.
 
 If that setting doesn't include the front end, or the front end doesn't send
-`X-Forwarded-For`, all visitors appear to have the front end's address, and one
-of them can get all of them blocked. The proxy then logs `can't tell visitors
+`X-Forwarded-For`, all visitors count as one client. One of them can then make
+the others wait much longer for a turn to log in, and hide log messages about
+them. The proxy then logs `can't tell visitors
 apart`, at most once an hour. A request sent directly to the proxy, for example
 with `curl` on the same host, causes that message too.
 
@@ -371,12 +389,10 @@ grep 'possible Immich API change' proxy.log
    ```
    The diff of `reviewed-api.json` shows every request-side change to the
    allowlisted routes. Check each against the validators in `internal/proxy/routes.go`.
-4. After upgrading, run with `SHARE_GUARD_MODE=log` and `-v`, browse a few shares (photos,
-   video, map, downloads, a password link), and check for `would block`.
 
-The spec doesn't show which parameters the web UI sends, so step 4 is still
-needed for those. Requests the UI makes outside the share page, such as
-startup calls and static files, also only show up in step 4.
+The spec doesn't show which parameters the web UI sends, or which requests it
+makes outside the share page, such as startup calls and static files. If share
+pages don't work after an upgrade, look for `blocked` in the log.
 
 ## Tests
 

@@ -137,6 +137,21 @@ func mutatedSpec(t *testing.T) []byte {
 
 var update = flag.Bool("update", false, "rewrite reviewed-api.json from the fixture")
 
+// buildShape records the shape of the allowlisted routes in a spec.
+func buildShape(raw []byte, routes []*route) (*apiShape, error) {
+	doc, ops, err := parseSpec(raw)
+	if err != nil {
+		return nil, err
+	}
+	s := &apiShape{Version: doc.Info.Version, Routes: map[string]map[string]any{}}
+	for _, rt := range routes {
+		if op, ok := ops[rt.id()]; ok {
+			s.Routes[rt.id()] = doc.shape(op)
+		}
+	}
+	return s, nil
+}
+
 // reviewed-api.json must match the fixture. After replacing the fixture, run
 // go test ./internal/proxy -run TestReviewedAPI -update and review the diff of
 // reviewed-api.json: it shows every change to the share API.
@@ -198,7 +213,7 @@ func TestDriftDetects(t *testing.T) {
 
 func TestBlockedRequestClassification(t *testing.T) {
 	up := newUpstream(t)
-	p, logs := newLoggedProxy(t, up, func(c *Config) { c.FailLimit = 0 })
+	p, logs := newLoggedProxy(t, up, nil)
 	info, _, err := analyzeSpec(mutatedSpec(t), p.routes)
 	if err != nil {
 		t.Fatal(err)
@@ -261,7 +276,7 @@ func TestWatchSpec(t *testing.T) {
 		_, _ = w.Write(spec)
 	}
 	fails = 3
-	p, logs := newLoggedProxy(t, up, func(c *Config) { c.FailLimit = 0 })
+	p, logs := newLoggedProxy(t, up, nil)
 	p.cfg.SpecInterval = 20 * time.Millisecond
 	p.specRetryMin, p.specRetryMax = time.Millisecond, 4*time.Millisecond
 

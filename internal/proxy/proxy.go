@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"log/slog"
 	"net"
@@ -25,8 +24,6 @@ import (
 	"sync/atomic"
 	"time"
 )
-
-const sharedLinkCookie = "immich_shared_link_token"
 
 // Credentials and other headers that are always removed from client requests.
 // The share key headers are removed too: the web UI sends the key as a query
@@ -46,14 +43,16 @@ var strippedHeaders = []string{
 var strippedQuery = []string{"apiKey", "sessionKey"}
 
 type reqInfo struct {
-	ip       string
-	api      bool
-	route    *route  // nil for web paths, or for unmatched API paths in log-only mode
-	reserved places  // held in the failure limit
-	attempt  attempt // what the request tests, counted if Immich denies it
-	// crossSite marks a share page opened from another site (see admit).
-	crossSite bool
-	body      *idleBody // the client's body, if the route takes one
+	ip    string
+	api   bool
+	route *route // nil for web paths, or for unmatched API paths in log-only mode
+	share share  // what the request names, if that must exist (see admit)
+	login *turn  // held while Immich checks a password
+	// knowsSlug means that the visitor has a cookie for the share's slug.
+	// giveSlug means that they get one with the response.
+	knowsSlug, giveSlug bool
+	shareCookie         string    // what Immich set, empty if there is no valid one
+	body                *idleBody // the client's body, if the route takes one
 }
 
 type ctxKey struct{}
@@ -66,11 +65,6 @@ type verdict struct {
 	// Immich API change: unknown parameters or fields on allowed routes,
 	// invalid values, and share routes missing from the allowlist.
 	drift bool
-	// confirm answers with a page that asks the visitor to continue, instead
-	// of an error.
-	confirm bool
-	// location redirects to another path on this site, instead of an error.
-	location string
 }
 
 var allow = verdict{}
@@ -86,8 +80,14 @@ type Proxy struct {
 	cfg     Config
 	log     *slog.Logger
 	routes  []*route
-	limiter *failLimiter
 	shares  *shareChecker
+	cookies *signer
+	// Gates (see gate.go) for guesses of share passwords and slugs.
+	passwords *gates
+	slugs     *gate
+	// Wrong slugs that have counted as guesses.
+	wrongSlugs *recent
+	wait       time.Duration // for turns, in total
 	// Separate, so that one kind of message doesn't hide the others.
 	refuseLogs, driftLogs, errorLogs, stripLogs *logLimiter
 
@@ -113,12 +113,16 @@ func New(cfg Config, log *slog.Logger) *Proxy {
 	transport.MaxIdleConns = maxIdleUpstream
 	transport.MaxIdleConnsPerHost = maxIdleUpstream
 	p := &Proxy{
-		cfg:       cfg,
-		log:       log,
-		routes:    buildRoutes(cfg),
-		limiter:   newFailLimiter(cfg.FailLimit),
-		shares:    newShareChecker(cfg.Upstream, transport, cfg.ShareCheckTTL),
-		transport: transport,
+		cfg:        cfg,
+		log:        log,
+		routes:     buildRoutes(cfg),
+		cookies:    newSigner(),
+		passwords:  newGates(guessPace),
+		slugs:      newGate(guessPace),
+		wrongSlugs: newRecent(slugCountsFor),
+		wait:       maxWait,
+		shares:     newShareChecker(cfg.Upstream, transport, cfg.ShareCheckTTL),
+		transport:  transport,
 
 		refuseLogs: newLogLimiter(),
 		driftLogs:  newLogLimiter(),
@@ -151,17 +155,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.warnFrontEnd(remoteHost(r), problem)
 	}
 	info := &reqInfo{ip: ip}
+	cookies := r.Header["Cookie"] // sanitizeRequest removes the proxy's own
 
-	if p.limiter.blocked(info.ip) {
-		if !p.cfg.LogOnly {
-			p.log.Debug("rate limited", requestAttrs(r, info.ip)...)
-			p.refuse(w, r, http.StatusTooManyRequests)
-			return
-		}
-		p.log.Warn("would rate limit", requestAttrs(r, info.ip)...)
-	}
-
-	if stripped := sanitizeRequest(r); len(stripped) > 0 {
+	if stripped := p.sanitizeRequest(r, info); len(stripped) > 0 {
 		if n := len(stripped) - maxLogItems; n > 0 {
 			stripped = append(stripped[:maxLogItems], fmt.Sprintf("and %d more", n))
 		}
@@ -169,32 +165,24 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			append(requestAttrs(r, info.ip), "items", stripped)...)
 	}
 
-	defer p.release(info)
 	v := p.check(r, info)
-	// A login's body is read first. Otherwise a client could hold places in the
-	// failure limit by sending bodies slowly, and lock out others behind its IP.
+	info.knowsSlug = info.share.isSlug() && p.cookies.knowsSlug(cookies, info.share.value)
+	// A login's body is read first. Otherwise clients could hold a share's turns
+	// by sending bodies slowly, and keep others from logging in.
 	login := info.route != nil && info.route.access == accessLogin
 	if v.status == 0 && login {
 		v = p.checkBody(w, r, info)
 	}
 	if v.status == 0 {
 		v = p.admit(r, info)
+		defer info.login.end(false) // unless Immich's answer has ended it
 	}
 	if v.status == 0 && !login {
 		v = p.checkBody(w, r, info)
 	}
 	p.logVerdict(v, r, info)
 	if v.status != 0 && !p.cfg.LogOnly {
-		switch {
-		case v.confirm:
-			writeContinue(w, r.URL.Path, v.status)
-		case v.location != "":
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("Location", v.location)
-			w.WriteHeader(v.status)
-		default:
-			p.refuse(w, r, v.status)
-		}
+		p.refuse(w, r, v.status)
 		return
 	}
 
@@ -208,73 +196,87 @@ func (p *Proxy) refuse(w http.ResponseWriter, r *http.Request, status int) {
 	if hasBody(r) {
 		setReadDeadline(w, p.timeouts.refuse)
 	}
-	if status == http.StatusRequestTimeout {
+	switch status {
+	case http.StatusRequestTimeout:
 		// After a read has timed out, the server cancels every later request on
 		// the connection, and a front end may use it for other visitors.
 		w.Header().Set("Connection", "close")
+	case http.StatusTooManyRequests:
+		w.Header().Set("Retry-After", "10")
 	}
 	writeError(w, status)
 }
 
 // admit decides whether a request that passed check may be forwarded now. It
-// runs the share check for routes that need it, and reserves places in the
-// failure limit for requests on which Immich tests a guess.
+// asks Immich about the share the request names, and waits for a turn if the
+// request may be a guess.
 func (p *Proxy) admit(r *http.Request, info *reqInfo) verdict {
+	if info.share == (share{}) {
+		return allow
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), p.wait)
+	defer cancel()
+	err := p.findShare(ctx, info)
+	if info.route == nil && errors.Is(err, errShareDenied) {
+		return allow // Immich has a page for this
+	}
+	if err != nil {
+		return shareVerdict(err)
+	}
 	if info.route == nil {
-		if !isShareEntry(r.URL) {
-			if info.crossSite {
-				return admitDeepLink(r.URL.Path)
-			}
+		return allow
+	}
+	switch info.route.access {
+	case accessKnown:
+		return allow
+	case accessLogin:
+		if p.cfg.LogOnly {
 			return allow
 		}
-		info.attempt = pageAttempt(r.URL.Path)
-	} else {
-		switch info.route.access {
-		case accessPublic:
-			return allow
-		case accessLogin:
-		case accessCookie:
-			param, value := shareParam(r.URL.Query())
-			info.attempt = shareAttempt(param, value, r.Header.Get("Cookie"))
-		case accessShare:
-			fallthrough
-		default: // any other value gets the strictest check
-			v := p.checkShare(r, info)
-			if v.status == 0 {
-				// The share is accessible. Don't hold the place for a long download.
-				p.release(info)
-			}
-			return v
+		if info.login = p.passwords.get(info.share).enter(ctx, clientNetwork(info.ip)); info.login == nil {
+			return shareVerdict(errNotTurn)
 		}
+		return allow
+	case accessShare:
+		fallthrough
+	default: // any other value gets the strictest check
+		return shareVerdict(p.shares.accessible(info.share, info.shareCookie, info.ip))
 	}
-	if !p.reserve(info) {
-		return tooManyPending
-	}
-	// Another site's page can open bad share links over and over in a popup, so
-	// those may use only half of the limit. After that the visitor has to click.
-	// This is checked with the place held, so that a burst can't pass it.
-	if info.crossSite && p.limiter.overHalf(info.ip) {
-		p.release(info)
-		return verdict{status: http.StatusForbidden, confirm: true,
-			reason: "opened from another site after too many failures, asking the visitor to continue"}
-	}
-	return allow
 }
 
-// admitDeepLink decides about a share page that another site opened with a URL
-// that isn't the entry page's. Immich's answer doesn't show whether the key is
-// valid. Only the web app's own requests do, and those come from this site, so
-// another site could use bad links to get its visitors blocked. A redirect to
-// the entry page, where the key counts within half of the limit, also covers
-// tracking parameters that other sites add. A link to a single asset, whose ID
-// can be wrong too, needs a click.
-func admitDeepLink(path string) verdict {
-	if entry, ok := entryPath(path); ok {
-		return verdict{status: http.StatusFound, location: entry,
-			reason: "opened from another site, redirecting to the plain share link"}
+// findShare checks that the share exists, and returns nil or one of the errors
+// of shareChecker.exists, or errNotTurn.
+func (p *Proxy) findShare(ctx context.Context, info *reqInfo) error {
+	s := info.share
+	var t *turn
+	if s.isSlug() && !info.knowsSlug && !p.cfg.LogOnly {
+		// Even if the slug is known to exist. Otherwise a fast answer would
+		// confirm a guess.
+		if t = p.slugs.enter(ctx, clientNetwork(info.ip)); t == nil {
+			return errNotTurn
+		}
 	}
-	return verdict{status: http.StatusForbidden, confirm: true,
-		reason: "link to a single asset opened from another site, asking the visitor to continue"}
+	err := p.shares.exists(s, info.ip)
+	// A wrong slug that is requested again isn't a new guess. Without a turn it
+	// isn't remembered either, because only turns limit how many there are.
+	if t.end(t != nil && errors.Is(err, errShareDenied) && p.wrongSlugs.add(s.value)) {
+		p.log.Warn("too many unknown slugs, new visitors to custom URLs have to wait", "ip", info.ip)
+	}
+	info.giveSlug = err == nil && s.isSlug() && !info.knowsSlug
+	return err
+}
+
+// shareVerdict turns the result of asking about a share into a verdict.
+func shareVerdict(err error) verdict {
+	switch {
+	case err == nil:
+		return allow
+	case errors.Is(err, errNotTurn):
+		return reject(http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, errShareDenied):
+		return reject(http.StatusUnauthorized, "share denied by Immich (password required, expired, or invalid)")
+	}
+	return reject(http.StatusBadGateway, err.Error())
 }
 
 func (p *Proxy) logVerdict(v verdict, r *http.Request, info *reqInfo) {
@@ -297,12 +299,10 @@ func (p *Proxy) logVerdict(v verdict, r *http.Request, info *reqInfo) {
 	switch {
 	case v.drift && p.cfg.LogOnly:
 		refused(slog.LevelWarn, driftMsg+": would block")
-	case v.location != "" && !p.cfg.LogOnly:
-		p.log.Debug("redirected", attrs...)
 	case p.cfg.LogOnly:
 		refused(slog.LevelWarn, "would block")
 	case v.status == http.StatusTooManyRequests:
-		p.log.Debug("rate limited", attrs...)
+		p.log.Debug("too many requests", attrs...)
 	case v.status == http.StatusBadGateway:
 		refused(slog.LevelError, "share check failed")
 	case v.drift:
@@ -315,40 +315,6 @@ func (p *Proxy) logVerdict(v verdict, r *http.Request, info *reqInfo) {
 // requestAttrs returns the log attributes that identify a request.
 func requestAttrs(r *http.Request, ip string) []any {
 	return []any{"ip", ip, "method", truncate(r.Method, maxLogMethod), "url", redactURL(r.URL)}
-}
-
-var tooManyPending = reject(http.StatusTooManyRequests, "too many pending requests")
-
-// reserve takes a place in the failure limit for each failure the request may
-// cause, less those it already has. It always succeeds in log-only mode.
-func (p *Proxy) reserve(info *reqInfo) bool {
-	if p.cfg.LogOnly {
-		return true
-	}
-	places, ok, b := p.limiter.reserve(info.ip, info.attempt, info.reserved)
-	info.reserved = places
-	if b != nil {
-		p.log.Warn("client blocked: too many share tokens in cookie", "ip", info.ip, "network", b.network, "tokens", len(info.attempt.tokens), "for", b.length)
-	}
-	return ok
-}
-
-func (p *Proxy) release(info *reqInfo) {
-	if info.reserved != (places{}) {
-		p.limiter.release(info.ip, info.reserved)
-		info.reserved = places{}
-	}
-}
-
-// fail counts a failed request. Only requests that Immich refused count, here
-// or in a share check. Those the proxy refuses by itself test no key, slug, ID
-// or password, and ordinary visitors can cause many of them: after an Immich
-// API change, or with a leftover Immich login cookie, which makes the share
-// page ask for the user's account.
-func (p *Proxy) fail(info *reqInfo) {
-	if b := p.limiter.fail(info.ip, info.attempt); b != nil && !p.cfg.LogOnly {
-		p.log.Warn("client blocked: too many failures", "ip", info.ip, "network", b.network, "for", b.length)
-	}
 }
 
 // check validates a sanitized request, except for the contents of its body
@@ -370,31 +336,27 @@ func (p *Proxy) check(r *http.Request, info *reqInfo) verdict {
 	if err != nil {
 		return reject(http.StatusBadRequest, "malformed query string")
 	}
-	if (info.api || isSharePage(path)) && r.Header.Get("Sec-Fetch-Site") == "cross-site" {
-		// Only share pages are meant to be linked to.
-		if info.api || !opensLink(r) {
+	if info.api {
+		// The share page never needs this. Otherwise other sites could use their
+		// visitors' browsers to guess passwords.
+		if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
 			return reject(http.StatusForbidden, "request from another site")
 		}
-		info.crossSite = true
-	}
-	if info.api {
 		return p.checkAPI(r, info, q)
 	}
-	return p.checkWeb(r)
-}
-
-// opensLink reports whether a browser sent a cross-site request to open a page,
-// and not for something in another site's page. Such a page could otherwise load
-// URLs with bad share keys, as hidden images for example, until its visitor's IP
-// is blocked. Those requests must be refused, not just left uncounted, because a
-// client that isn't a browser can send any header, and would get unlimited
-// guesses.
-func opensLink(r *http.Request) bool {
-	return (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
-		r.Header.Get("Sec-Fetch-Dest") == "document" && // not a frame
-		// A page can prefetch many links without a click. If that fails, the
-		// browser loads the link normally once it is clicked.
-		r.Header.Get("Sec-Purpose") == ""
+	// Otherwise images, frames or prefetches on other sites could use up the
+	// attempts at slugs, from the addresses of those sites' visitors.
+	if r.Header.Get("Sec-Fetch-Site") == "cross-site" &&
+		(r.Header.Get("Sec-Fetch-Dest") != "document" || r.Header.Get("Sec-Purpose") != "") {
+		return reject(http.StatusForbidden, "request from another site that doesn't open the page")
+	}
+	if v := p.checkWeb(r); v.status != 0 {
+		return v
+	}
+	if isShareEntry(r.URL) {
+		info.share = pageShare(r.URL)
+	}
+	return allow
 }
 
 func (p *Proxy) checkWeb(r *http.Request) verdict {
@@ -496,35 +458,10 @@ func (p *Proxy) checkAPI(r *http.Request, info *reqInfo, q url.Values) verdict {
 
 	// Forward a canonical query string, so Immich parses exactly what was checked.
 	r.URL.RawQuery = q.Encode()
-	return allow
-}
-
-// checkShare asks Immich whether the request's share key (or slug) and share
-// cookie grant access, enforcing share passwords on every content route.
-func (p *Proxy) checkShare(r *http.Request, info *reqInfo) verdict {
-	param, value := shareParam(r.URL.Query())
-	cookie := r.Header.Get("Cookie")
-	err := p.shares.check(param, value, cookie, info.ip, func(tested string) bool {
-		info.attempt = shareAttempt(param, value, tested)
-		return p.reserve(info)
-	})
-	// A cached or merged denial counts too, if it is the client's first.
-	info.attempt = shareAttempt(param, value, cookie)
-	switch {
-	case err == nil:
-		// The forwarded request tests other things, such as an asset ID.
-		info.attempt = attempt{}
-		return allow
-	case errors.Is(err, errTooManyPending):
-		return tooManyPending
-	case errors.Is(err, errShareDenied):
-		if !p.cfg.LogOnly { // the request is forwarded, and counted if it fails
-			p.fail(info)
-		}
-		return reject(http.StatusUnauthorized, "share denied by Immich (password required, expired, or invalid)")
-	default:
-		return reject(http.StatusBadGateway, err.Error())
+	if rt.access != accessPublic {
+		info.share = queryShare(q)
 	}
+	return allow
 }
 
 // checkBody validates the request's body and replaces it with a canonical
@@ -574,13 +511,32 @@ func (p *Proxy) canonBody(r *http.Request, info *reqInfo) verdict {
 	if err != nil {
 		return rejectBody("body", err)
 	}
-	setBody(r, readCloser{bytes.NewReader(canon), orig}, int64(len(canon)), ct)
+	setBody(r, &sentBody{canon, orig}, int64(len(canon)), ct)
 	return allow
 }
 
 type readCloser struct {
 	io.Reader
 	io.Closer
+}
+
+// sentBody is a body in memory. It lets go of the data once all of it has been
+// read, because the request exists until the response has been sent, and a
+// download can take hours.
+type sentBody struct {
+	rest []byte
+	io.Closer
+}
+
+func (b *sentBody) Read(p []byte) (int, error) {
+	if len(b.rest) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, b.rest)
+	if b.rest = b.rest[n:]; len(b.rest) == 0 {
+		b.rest = nil
+	}
+	return n, nil
 }
 
 // unread returns body with head, which was already read from it, put back.
@@ -601,9 +557,10 @@ func hasBody(r *http.Request) bool {
 	return r.ContentLength > 0 || len(r.TransferEncoding) > 0
 }
 
-// sanitizeRequest removes every credential except the share key and the
-// password-protected share cookie. It returns what was removed, for logging.
-func sanitizeRequest(r *http.Request) []string {
+// sanitizeRequest removes every credential except the share key and the share
+// cookie, and that one too if this proxy hasn't signed it (see cookies.go). It
+// returns the credentials that were removed, for logging.
+func (p *Proxy) sanitizeRequest(r *http.Request, info *reqInfo) []string {
 	var stripped []string
 	for _, h := range strippedHeaders {
 		if _, ok := r.Header[http.CanonicalHeaderKey(h)]; ok {
@@ -612,30 +569,25 @@ func sanitizeRequest(r *http.Request) []string {
 		}
 	}
 
-	// Rebuild the Cookie header from raw pairs, keeping only the share cookie,
-	// and only if its tokens can be counted (see shareTokens).
-	// Raw pairs are kept verbatim, because the cookie's value is a
-	// comma-separated list that net/http would quote on re-serialization.
-	var keep []string
+	// Values are used verbatim, because the share cookie's is a list that
+	// net/http might quote.
 	for _, line := range r.Header.Values("Cookie") {
 		for _, pair := range strings.Split(line, ";") {
-			pair = strings.TrimSpace(pair)
-			if pair == "" {
-				continue
-			}
-			name, value, _ := strings.Cut(pair, "=")
-			if name != sharedLinkCookie {
+			name, value, _ := strings.Cut(strings.TrimSpace(pair), "=")
+			switch {
+			case name == "" || strings.HasPrefix(name, slugCookiePrefix):
+			case name != sharedLinkCookie:
 				stripped = append(stripped, "cookie:"+truncate(name, 40))
-			} else if _, ok := shareTokens(value); !ok {
-				stripped = append(stripped, "malformed cookie:"+name)
-			} else {
-				keep = append(keep, pair)
+			case info.shareCookie == "":
+				// Without a valid signature it is most likely from before a
+				// restart, and the visitor is asked for the password again.
+				info.shareCookie, _ = p.cookies.openShareCookie(value)
 			}
 		}
 	}
 	r.Header.Del("Cookie")
-	if len(keep) > 0 {
-		r.Header.Set("Cookie", strings.Join(keep, "; "))
+	if info.shareCookie != "" {
+		r.Header.Set("Cookie", sharedLinkCookie+"="+info.shareCookie)
 	}
 
 	if r.URL.RawQuery != "" {
@@ -663,14 +615,8 @@ func (p *Proxy) rewrite(pr *httputil.ProxyRequest) {
 	pr.Out.Trailer = nil
 
 	// ReverseProxy has already removed incoming X-Forwarded-* headers.
-	proto, host := "http", pr.In.Host
-	if pr.In.TLS != nil {
-		proto = "https"
-	}
+	host := pr.In.Host
 	if p.trusted(net.ParseIP(remoteHost(pr.In))) {
-		if v := lastForwarded(pr.In.Header, "X-Forwarded-Proto"); v == "http" || v == "https" {
-			proto = v
-		}
 		if v := lastForwarded(pr.In.Header, "X-Forwarded-Host"); reForwardedHost.MatchString(v) {
 			host = v
 		}
@@ -678,7 +624,7 @@ func (p *Proxy) rewrite(pr *httputil.ProxyRequest) {
 	if info != nil {
 		pr.Out.Header.Set("X-Forwarded-For", info.ip)
 	}
-	pr.Out.Header.Set("X-Forwarded-Proto", proto)
+	pr.Out.Header.Set("X-Forwarded-Proto", p.scheme(pr.In))
 	pr.Out.Header.Set("X-Forwarded-Host", host)
 
 	if info != nil && info.api {
@@ -691,6 +637,19 @@ func (p *Proxy) rewrite(pr *httputil.ProxyRequest) {
 			pr.Out.Header.Del("If-None-Match")
 		}
 	}
+}
+
+// scheme returns "https" or "http", as the client used it.
+func (p *Proxy) scheme(r *http.Request) string {
+	if p.trusted(net.ParseIP(remoteHost(r))) {
+		if v := lastForwarded(r.Header, "X-Forwarded-Proto"); v == "http" || v == "https" {
+			return v
+		}
+	}
+	if r.TLS != nil {
+		return "https"
+	}
+	return "http"
 }
 
 // lastForwarded returns the last entry of a comma-separated forwarding
@@ -727,9 +686,6 @@ func (p *Proxy) finishResponse(resp *http.Response) error {
 		return err
 	}
 	if info, _ := resp.Request.Context().Value(ctxKey{}).(*reqInfo); info != nil {
-		// Any failure has been counted. Don't hold the place while the client
-		// takes the response, which can be slow.
-		p.release(info)
 		resp.Body = &responseBody{resp.Body, p, resp.Request, info.ip}
 	}
 	return nil
@@ -762,30 +718,30 @@ func (b *responseBody) Read(buf []byte) (int, error) {
 func (p *Proxy) modifyResponse(resp *http.Response) error {
 	info, _ := resp.Request.Context().Value(ctxKey{}).(*reqInfo)
 
-	filterSetCookies(resp.Header)
+	p.cookies.signSetCookies(resp.Header)
 	resp.Header.Del("X-Powered-By")
 
 	if info == nil {
 		return nil
 	}
+	if info.giveSlug && (info.route == nil || !info.route.file) { // files may be cached
+		resp.Header.Add("Set-Cookie", p.cookies.slugCookie(info.share.value, resp.Request.Header.Get("X-Forwarded-Proto") == "https").String())
+	}
 	if !info.api {
 		// Added to any policy Immich sends, and both apply. Otherwise another
 		// site could show share pages in a frame.
 		resp.Header.Add("Content-Security-Policy", "frame-ancestors 'self'")
-		// Immich answers /share/<key> and /s/<slug> with 404 when the key or
-		// slug is invalid, and otherwise with page metadata that includes
-		// the share key. Count those 404s, or the web page would be an
-		// unlimited oracle for guessing slugs.
-		if resp.StatusCode == http.StatusNotFound && isShareEntry(resp.Request.URL) {
-			p.fail(info)
-		}
 		return nil
 	}
 	switch resp.StatusCode {
 	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
-		// Includes invalid share keys and "no access" to asset or album IDs.
-		p.fail(info)
+		// Immich answers 400 if the share has no password.
+		if info.login.end(resp.StatusCode != http.StatusBadRequest) {
+			p.log.Warn("too many wrong share passwords, logins to this share have to wait", requestAttrs(resp.Request, info.ip)...)
+		}
 		p.log.Debug("upstream rejected", append([]any{"status", resp.StatusCode}, requestAttrs(resp.Request, info.ip)...)...)
+	default:
+		info.login.end(false)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 ||
@@ -823,21 +779,6 @@ func (p *Proxy) modifyResponse(resp *http.Response) error {
 	}
 	resp.Body = readCloser{body, resp.Body}
 	return nil
-}
-
-// filterSetCookies drops every Set-Cookie except the share password cookie.
-func filterSetCookies(h http.Header) {
-	vals := h.Values("Set-Cookie")
-	if len(vals) == 0 {
-		return
-	}
-	h.Del("Set-Cookie")
-	for _, v := range vals {
-		name, _, _ := strings.Cut(v, "=")
-		if strings.TrimSpace(name) == sharedLinkCookie {
-			h.Add("Set-Cookie", v)
-		}
-	}
 }
 
 func (p *Proxy) errorHandler(w http.ResponseWriter, r *http.Request, err error) {
@@ -883,24 +824,6 @@ func writeError(w http.ResponseWriter, status int) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"message": http.StatusText(status), "statusCode": status})
-}
-
-// writeContinue sends a page with a link to the share page at path, which must
-// have passed checkWeb. Following it is a request from this site.
-func writeContinue(w http.ResponseWriter, path string, status int) {
-	h := w.Header()
-	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Cache-Control", "no-store")
-	h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
-	w.WriteHeader(status)
-	_, _ = fmt.Fprintf(w, `<!DOCTYPE html>
-<html lang="en">
-<meta name="viewport" content="width=device-width">
-<title>Shared photos</title>
-<p>Another site opened this link to shared photos.</p>
-<p><a href="%s">Continue</a></p>
-</html>
-`, html.EscapeString(path))
 }
 
 // remoteHost returns the address of the connecting peer, without the port.
@@ -977,21 +900,21 @@ func parseHop(hop string) net.IP {
 
 // warnFrontEnd logs a problem from findClient, but only once in a while,
 // because clients that can reach the proxy directly can cause it. If a front
-// end isn't recognized, all its visitors share one failure limit, so any of
-// them can get all of them blocked.
+// end isn't recognized, all its visitors count as one client, so any of them can
+// make the others wait for turns and hide log messages about them.
 func (p *Proxy) warnFrontEnd(peer, problem string) {
 	now := time.Now().UnixNano()
 	last := p.frontEndWarned.Load()
 	if last != 0 && now-last < int64(frontEndWarnInterval) || !p.frontEndWarned.CompareAndSwap(last, now) {
 		return
 	}
-	p.log.Warn("can't tell visitors apart if this is the front end: they would all be blocked together",
+	p.log.Warn("can't tell visitors apart if this is the front end: they all count as one client",
 		"peer", peer, "problem", problem)
 }
 
 const frontEndWarnInterval = time.Hour
 
-// Share entry pages, which Immich validates itself: /share/<key> or
+// Share entry pages, on which Immich's status shows whether the share exists: /share/<key> or
 // /s/<slug>, with no further segments and no query. Deeper paths and query
 // strings get a 404 status from Immich even for valid shares, because it
 // matches the rest of the URL as part of the key.
@@ -999,20 +922,6 @@ var reShareEntry = regexp.MustCompile(`^/(share|s)/[^/]+$`)
 
 func isShareEntry(u *url.URL) bool {
 	return u.RawQuery == "" && reShareEntry.MatchString(u.Path)
-}
-
-// A share page in any form. Those that aren't entry pages get a 404 status, but
-// the page still contains the web app, which then requests the share.
-var reSharePage = regexp.MustCompile(`^(/(?:share|s)/[^/]+)(?:/|$)`)
-
-func isSharePage(path string) bool { return reSharePage.MatchString(path) }
-
-// entryPath returns the entry page for a share page's path. It reports false if
-// the page shows a single asset, which the entry page wouldn't.
-func entryPath(path string) (string, bool) {
-	entry := reSharePage.FindStringSubmatch(path)[1]
-	rest := strings.TrimSuffix(strings.TrimPrefix(path, entry), "/")
-	return entry, rest == "" || rest == "/photos"
 }
 
 // These also match misspelled paths, such as //share/<key>, which are refused
