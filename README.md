@@ -125,7 +125,7 @@ The proxy narrows what reaches Immich:
   unlocked at once than the limit is locked out. A share cookie that isn't a
   plain token list is removed.
 
-Allowed API routes (Immich 4.0.0):
+Allowed API routes (Immich 4.0.1):
 
 ```
 GET  server/config, server/features, server/media-types, public/config (public)
@@ -350,7 +350,7 @@ grep 'possible Immich API change' proxy.log
 2. For each difference, update `buildRoutes`, the deny maps, the body structs
    in `internal/proxy/body.go`, or `excludedShareRoutes`. A new parameter needs a decision:
    allow it only if the share page sends it.
-3. Replace `internal/proxy/testdata/immich-openapi-4.0.0.json` with the new spec (renamed),
+3. Replace `internal/proxy/testdata/immich-openapi-4.0.1.json` with the new spec (renamed),
    update `fixture` in `internal/proxy/drift_test.go`, then regenerate the
    reviewed shapes and rebuild:
    ```

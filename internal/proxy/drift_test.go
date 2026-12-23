@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const fixture = "testdata/immich-openapi-4.0.0.json"
+const fixture = "testdata/immich-openapi-4.0.1.json"
 
 func readFixture(t *testing.T) []byte {
 	t.Helper()
