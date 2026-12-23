@@ -52,7 +52,7 @@ const (
 // times the limit each one gets.
 var v6Scopes = [...]struct{ bits, factor int }{{64, 1}, {56, 4}, {48, 16}}
 
-// A scope is a network whose failures are counted together.
+// A scope is a network whose clients are counted together.
 type scope struct {
 	key   string
 	limit int
@@ -109,15 +109,6 @@ func (l *failLimiter) enabled() bool { return l.limit > 0 }
 // perFailure is the time it takes for one failure to be forgiven.
 func (e *failEntry) perFailure() time.Duration { return max(failDay/time.Duration(e.limit), 1) }
 
-// limitKey returns the counting key for a client IP: the address itself
-// for IPv4, its /64 prefix for IPv6.
-func limitKey(ip string) string {
-	if v6 := parseIPv6(ip); v6 != nil {
-		return v6Prefix(v6, v6Scopes[0].bits)
-	}
-	return ip
-}
-
 // parseIPv6 returns nil if ip isn't an IPv6 address.
 func parseIPv6(ip string) net.IP {
 	parsed := net.ParseIP(ip)
@@ -131,18 +122,21 @@ func v6Prefix(ip net.IP, bits int) string {
 	return (&net.IPNet{IP: ip.Mask(net.CIDRMask(bits, 128)), Mask: net.CIDRMask(bits, 128)}).String()
 }
 
-// scopes returns the networks that ip's failures count for, smallest first.
-func (l *failLimiter) scopes(ip string) []scope {
+// scopesOf returns the networks that something ip does counts for, smallest
+// first, given the limit for a single client.
+func scopesOf(ip string, limit int) []scope {
 	v6 := parseIPv6(ip)
 	if v6 == nil {
-		return []scope{{ip, l.limit}}
+		return []scope{{ip, limit}}
 	}
 	var out []scope
 	for _, s := range v6Scopes {
-		out = append(out, scope{v6Prefix(v6, s.bits), s.factor * l.limit})
+		out = append(out, scope{v6Prefix(v6, s.bits), s.factor * limit})
 	}
 	return out
 }
+
+func (l *failLimiter) scopes(ip string) []scope { return scopesOf(ip, l.limit) }
 
 func (l *failLimiter) blocked(ip string) bool {
 	if !l.enabled() {

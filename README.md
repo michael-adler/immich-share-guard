@@ -55,7 +55,8 @@ The proxy narrows what reaches Immich:
   share check has passed, except for the small login body, and a client that
   sends nothing for a minute in the middle of one is disconnected. So is one
   that stops receiving a response for 5 minutes. A login body must arrive within
-  10 seconds. Repeated asset IDs in a download are removed, because Immich would
+  10 seconds. One client can send only 8 bodies over 64 KB at once, not counting
+  uploads. Repeated asset IDs in a download are removed, because Immich would
   add the file to the archive again for each one.
 - **Uploads checked.** With `SHARE_GUARD_ALLOW_UPLOAD`, only the form fields
   the share page sends are accepted. A sidecar file, visibility, custom
@@ -112,7 +113,10 @@ The proxy narrows what reaches Immich:
   photo's file. Links to share pages may use only half of the limit, because
   another site can open many bad ones in a popup. After that, a visitor who
   follows a link to a share from another site gets a page with a "Continue"
-  link first.
+  link first. A link from another site to a single photo in a share always gets
+  that page. One to a share page with extra parameters, such as those some sites
+  add for tracking, is redirected to the plain share link. Share pages are also
+  sent with `Content-Security-Policy: frame-ancestors 'self'`.
 
   A key or slug that is denied again with the same cookie doesn't count again,
   so a gallery left open when its share expires doesn't block its visitor.
@@ -251,9 +255,10 @@ passwords, and stripped credentials are replaced with `<redacted>`.
 Anyone can cause log messages by sending requests the proxy refuses. So that
 they can't fill the disk, long URLs are cut short, and after 30 messages about
 refused requests from one client in a minute (3000 from all clients), the rest
-are logged only with `-v`. Messages about stripped credentials have a separate
-limit of the same size. `SHARE_GUARD_MODE=log` has no such limit. Rotate the
-log as well, as [`docker-compose.yml`](docker-compose.yml) does.
+are logged only with `-v`. An IPv6 /56 gets 4 times as many as a single client,
+and a /48 16 times as many. Messages about stripped credentials, possible Immich
+API changes, and errors have separate limits of the same size.
+`SHARE_GUARD_MODE=log` has no such limit. Rotate the log as well, as [`docker-compose.yml`](docker-compose.yml) does.
 
 Use the internal HTTP address of Immich as the upstream, not a URL that goes
 through another TLS proxy. Immich marks the share password cookie `Secure`
@@ -292,6 +297,12 @@ that isn't a trusted proxy. From `X-Forwarded-Proto` and `X-Forwarded-Host`
 it takes only the last entry, the one the front end added, because some
 front ends (Apache among them) append to a value the client sent. It ignores
 those headers from anyone not in `SHARE_GUARD_TRUSTED_PROXIES`.
+
+If that setting doesn't include the front end, or the front end doesn't send
+`X-Forwarded-For`, all visitors appear to have the front end's address, and one
+of them can get all of them blocked. The proxy then logs `can't tell visitors
+apart`, at most once an hour. A request sent directly to the proxy, for example
+with `curl` on the same host, causes that message too.
 
 Only the front end should be able to reach the proxy's port, and the front
 end should not be able to reach Immich directly.

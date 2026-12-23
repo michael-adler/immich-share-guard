@@ -14,9 +14,12 @@ import (
 
 const (
 	logWindow = time.Minute
-	// Messages per client (an IP, or an IPv6 /64) in each window.
+	// Messages per client (an IP, or an IPv6 /64) in each window. An IPv6 /56
+	// and /48 get more (see v6Scopes), but still only part of the total, so one
+	// client can't hide the messages about all others.
 	maxClientLogs = 30
-	// Messages from all clients in each window. It also bounds the memory used.
+	// Messages of one kind from all clients in each window. It also bounds the
+	// memory used.
 	maxTotalLogs = 3000
 
 	// Limits on what clients can put in one message.
@@ -32,7 +35,7 @@ type logLimiter struct {
 
 	mu      sync.Mutex
 	start   time.Time
-	clients map[string]int
+	clients map[string]int // by network
 	total   int
 }
 
@@ -43,19 +46,28 @@ func newLogLimiter() *logLimiter {
 // allow counts a message caused by ip and reports whether it is within the
 // limits. last is true for the final one before a limit is reached.
 func (l *logLimiter) allow(ip string) (ok, last bool) {
-	key := limitKey(ip)
+	scopes := scopesOf(ip, maxClientLogs)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if now := l.now(); now.Sub(l.start) >= logWindow {
 		l.start, l.total = now, 0
 		clear(l.clients)
 	}
-	if l.total >= maxTotalLogs || l.clients[key] >= maxClientLogs {
+	if l.total >= maxTotalLogs {
 		return false, false
 	}
+	for _, s := range scopes {
+		if l.clients[s.key] >= s.limit {
+			return false, false
+		}
+	}
 	l.total++
-	l.clients[key]++
-	return true, l.total == maxTotalLogs || l.clients[key] == maxClientLogs
+	last = l.total == maxTotalLogs
+	for _, s := range scopes {
+		l.clients[s.key]++
+		last = last || l.clients[s.key] == s.limit
+	}
+	return true, last
 }
 
 // logLimited logs a message caused by a client's request, at debug level if

@@ -20,10 +20,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 )
 
 const maxAssetIDs = 100_000
+
+var errTooManyIDs = fmt.Errorf("more than %d asset IDs", maxAssetIDs)
+
+// maxFormPairs is more than any form has, and small enough to parse.
+const maxFormPairs = 16
 
 const (
 	maxPassword = 1024
@@ -139,18 +145,61 @@ func mediaType(contentType string) string {
 	return mt
 }
 
-// decodeChecked decodes a JSON object into v. Every top-level field name must
-// pass the policy exactly (Go's own decoding would match names
-// case-insensitively), and there must be no trailing data.
-func decodeChecked(raw []byte, policy *bodyPolicy, v any) error {
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &top); err != nil {
-		return errors.New("body must be a JSON object")
+// scanBody checks a JSON object token by token, before it is decoded. Decoding
+// many small values takes many times the size of the body, so this stops at the
+// first field the policy doesn't allow, and at too many list elements. Field
+// names must match exactly. Go's own decoding would ignore case.
+func scanBody(raw []byte, policy *bodyPolicy) error {
+	errNotObject := errors.New("body must be a JSON object")
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return errNotObject
 	}
-	for _, k := range sortedKeys(top) {
-		if err := policy.check(k); err != nil {
+	elements := 0
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return errNotObject
+		}
+		if err := policy.check(key.(string)); err != nil {
 			return err
 		}
+		tok, err := dec.Token()
+		if err != nil {
+			return errNotObject
+		}
+		switch tok {
+		case json.Delim('{'):
+			return fmt.Errorf("field %q must not be an object", key)
+		case json.Delim('['):
+			for dec.More() {
+				if elements++; elements > maxAssetIDs {
+					return errTooManyIDs
+				}
+				tok, err := dec.Token()
+				if err != nil {
+					return errNotObject
+				}
+				if _, nested := tok.(json.Delim); nested {
+					return fmt.Errorf("nested value in field %q", key)
+				}
+			}
+			if _, err := dec.Token(); err != nil { // the closing bracket
+				return errNotObject
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil { // the closing brace
+		return errNotObject
+	}
+	return nil
+}
+
+// decodeChecked decodes a JSON object into v. The object must pass scanBody,
+// and there must be no trailing data.
+func decodeChecked(raw []byte, policy *bodyPolicy, v any) error {
+	if err := scanBody(raw, policy); err != nil {
+		return err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -168,7 +217,7 @@ func decodeChecked(raw []byte, policy *bodyPolicy, v any) error {
 // repeats could make a huge archive from a single photo.
 func canonUUIDs(ids []string) ([]string, error) {
 	if len(ids) > maxAssetIDs {
-		return nil, fmt.Errorf("too many asset IDs (%d)", len(ids))
+		return nil, errTooManyIDs
 	}
 	var out []string
 	seen := make(map[string]bool, len(ids))
@@ -273,6 +322,10 @@ func canonDownloadArchive(raw []byte, contentType string) ([]byte, string, error
 // canonArchiveForm handles the form: assetIds=<comma-separated>, archiveName,
 // edited.
 func canonArchiveForm(raw []byte) ([]byte, string, error) {
+	// As in scanBody, don't let many small values take a lot of memory.
+	if bytes.Count(raw, []byte("&")) >= maxFormPairs {
+		return nil, "", errors.New("too many form fields")
+	}
 	vals, err := url.ParseQuery(string(raw))
 	if err != nil {
 		return nil, "", err
@@ -288,6 +341,9 @@ func canonArchiveForm(raw []byte) ([]byte, string, error) {
 		v := vals[k][0]
 		switch k {
 		case "assetIds":
+			if strings.Count(v, ",") >= maxAssetIDs {
+				return nil, "", errTooManyIDs
+			}
 			b.AssetIDs = strings.Split(v, ",")
 		case "archiveName":
 			b.ArchiveName = &v
@@ -313,4 +369,51 @@ func canonArchiveForm(raw []byte) ([]byte, string, error) {
 		out.Set("edited", strconv.FormatBool(*b.Edited))
 	}
 	return []byte(out.Encode()), typeForm, nil
+}
+
+const (
+	// Bodies up to this size aren't counted. It holds about 1600 asset IDs.
+	smallBody = 64 << 10
+	// Larger bodies that one client may send at once, because each is held in
+	// memory until it has been checked.
+	maxLargeBodies = 8
+)
+
+// clientSlots limits what each client does at the same time. Larger IPv6
+// networks have limits too (see v6Scopes). It is safe for concurrent use.
+type clientSlots struct {
+	limit int
+	mu    sync.Mutex
+	used  map[string]int
+}
+
+func newClientSlots(limit int) *clientSlots {
+	return &clientSlots{limit: limit, used: map[string]int{}}
+}
+
+// acquire takes a slot and reports whether there was one. If so, the caller
+// must release it.
+func (c *clientSlots) acquire(ip string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	scopes := scopesOf(ip, c.limit)
+	for _, s := range scopes {
+		if c.used[s.key] >= s.limit {
+			return false
+		}
+	}
+	for _, s := range scopes {
+		c.used[s.key]++
+	}
+	return true
+}
+
+func (c *clientSlots) release(ip string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, s := range scopesOf(ip, c.limit) {
+		if c.used[s.key]--; c.used[s.key] <= 0 {
+			delete(c.used, s.key)
+		}
+	}
 }

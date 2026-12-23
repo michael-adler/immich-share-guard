@@ -9,9 +9,12 @@ import (
 	"encoding/json"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -541,14 +544,17 @@ func TestClientIP(t *testing.T) {
 	up := newUpstream(t)
 	p := newTestProxy(t, up, nil)
 	cases := []struct{ remote, xff, want string }{
-		{"203.0.113.7:1", "1.2.3.4", "203.0.113.7"},      // untrusted remote: ignore XFF
-		{"127.0.0.1:1", "1.2.3.4", "1.2.3.4"},            // trusted: use XFF
-		{"127.0.0.1:1", "6.6.6.6, 1.2.3.4", "1.2.3.4"},   // rightmost untrusted wins
-		{"127.0.0.1:1", "1.2.3.4, 127.0.0.1", "1.2.3.4"}, // skip trusted hops
-		{"127.0.0.1:1", "", "127.0.0.1"},                 // no XFF
-		{"[::1]:1", "2001:db8::1", "2001:db8::1"},        // IPv6
-		{"127.0.0.1:1", "garbage, 1.2.3.4", "1.2.3.4"},   // stop at garbage only if reached
-		{"127.0.0.1:1", "1.2.3.4, garbage", "127.0.0.1"}, // unparsable hop: fall back
+		{"203.0.113.7:1", "1.2.3.4", "203.0.113.7"},        // untrusted remote: ignore XFF
+		{"127.0.0.1:1", "1.2.3.4", "1.2.3.4"},              // trusted: use XFF
+		{"127.0.0.1:1", "6.6.6.6, 1.2.3.4", "1.2.3.4"},     // rightmost untrusted wins
+		{"127.0.0.1:1", "1.2.3.4, 127.0.0.1", "1.2.3.4"},   // skip trusted hops
+		{"127.0.0.1:1", "", "127.0.0.1"},                   // no XFF
+		{"[::1]:1", "2001:db8::1", "2001:db8::1"},          // IPv6
+		{"127.0.0.1:1", "garbage, 1.2.3.4", "1.2.3.4"},     // stop at garbage only if reached
+		{"127.0.0.1:1", "1.2.3.4, garbage", "127.0.0.1"},   // unparsable hop: fall back
+		{"127.0.0.1:1", "6.6.6.6, 1.2.3.4:555", "1.2.3.4"}, // with a port
+		{"127.0.0.1:1", "[2001:db8::1]:555", "2001:db8::1"},
+		{"127.0.0.1:1", "[2001:db8::1]", "2001:db8::1"},
 	}
 	for _, c := range cases {
 		r := get("/")
@@ -867,6 +873,8 @@ func TestRedactURL(t *testing.T) {
 		"/api/users/me?apiKey=SECRET&sessionKey=SECRET",
 		"/api/albums/" + testAlbum + "?slug=SECRET",
 		"/s/SECRET/photos/" + testAsset,
+		"/share//" + testKey, "/Share/" + testKey, "/x/share/" + testKey, "/S//SECRET",
+		"/api/albums?Key=" + testKey,
 		"/api/shared-links/login?key=" + testKey + "&password=SECRET",
 	} {
 		u, _ := url.Parse(raw)
@@ -1478,6 +1486,180 @@ func TestCrossSiteRefused(t *testing.T) {
 	}
 	if got := request("GET", page, "none", "document", ""); got != http.StatusTooManyRequests {
 		t.Errorf("after bad keys: got %d, want 429", got)
+	}
+}
+
+// Share pages with longer URLs also load the web app, whose own requests would
+// count bad keys and asset IDs. Another site may neither show nor open them.
+func TestCrossSiteDeepLinks(t *testing.T) {
+	up := newUpstream(t)
+	p := newTestProxy(t, up, func(c *Config) { c.AllowSlugs = true })
+	open := func(target, site, dest string) *httptest.ResponseRecorder {
+		r := get(target)
+		r.Header.Set("Sec-Fetch-Site", site)
+		r.Header.Set("Sec-Fetch-Dest", dest)
+		return do(p, r)
+	}
+	for _, entry := range []string{"/share/" + testKey, "/s/trip"} {
+		for tail, asset := range map[string]bool{
+			"/": false, "?x": false, "?fbclid=1": false, "/photos": false, "/photos/": false, "/photos?x=1": false,
+			"/" + testAsset: true, "/photos/" + testAsset: true, "/photos/" + testAsset + "/?x": true,
+		} {
+			target := entry + tail
+			if w := open(target, "cross-site", "iframe"); w.Code != http.StatusForbidden {
+				t.Errorf("%s in a frame: got %d, want 403", target, w.Code)
+			}
+			w := open(target, "cross-site", "document")
+			if asset {
+				path, _, _ := strings.Cut(target, "?")
+				if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), `<a href="`+path+`">Continue</a>`) {
+					t.Errorf("%s: got %d %q, want a link to continue", target, w.Code, w.Body)
+				}
+			} else if w.Code != http.StatusFound || w.Header().Get("Location") != entry {
+				t.Errorf("%s: got %d to %q, want a redirect to %s", target, w.Code, w.Header().Get("Location"), entry)
+			}
+			if n := up.count(); n != 0 {
+				t.Fatalf("%s: %d requests forwarded", target, n)
+			}
+			for _, site := range []string{"none", "same-origin"} {
+				if w := open(target, site, "document"); w.Code != http.StatusOK {
+					t.Errorf("%s from %s: got %d, want 200", target, site, w.Code)
+				}
+			}
+			up.mu.Lock()
+			up.reqs = nil
+			up.mu.Unlock()
+		}
+	}
+	// A path that isn't a share page doesn't become a redirect.
+	if w := open("/share/"+testKey+"/nope", "cross-site", "document"); w.Code != http.StatusNotFound {
+		t.Errorf("unknown page: got %d, want 404", w.Code)
+	}
+}
+
+func TestPagesNotFramed(t *testing.T) {
+	up := newUpstream(t)
+	up.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "img-src 'self'")
+	}
+	w := do(newTestProxy(t, up, nil), get("/share/"+testKey))
+	if got := w.Header().Values("Content-Security-Policy"); !slices.Equal(got, []string{"img-src 'self'", "frame-ancestors 'self'"}) {
+		t.Errorf("got policies %q", got)
+	}
+}
+
+func TestUpstreamConnectionsReused(t *testing.T) {
+	const clients, rounds = 40, 10
+	var opened atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(2 * time.Millisecond)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+	p := newTestProxy(t, &upstream{Server: srv}, nil)
+	var wg sync.WaitGroup
+	for range clients {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range rounds {
+				do(p, get("/favicon.ico"))
+			}
+		}()
+	}
+	wg.Wait()
+	// A few more than one per client, since a connection may not be idle yet.
+	if n := opened.Load(); n > 2*clients {
+		t.Errorf("%d connections for %d requests from %d clients", n, clients*rounds, clients)
+	}
+}
+
+// Bodies with very many small values are refused without decoding them.
+func TestBodyMemory(t *testing.T) {
+	up := newUpstream(t)
+	p := newTestProxy(t, up, nil)
+	fill := func(head, item, tail string) string {
+		return head + strings.Repeat(item, (7<<20)/len(item)) + tail
+	}
+	for name, c := range map[string]struct{ path, ct, body string }{
+		"fields":      {"info", typeJSON, fill(`{"a":0`, `,"b":0`, `}`)},
+		"IDs":         {"info", typeJSON, fill(`{"assetIds":[""`, `,""`, `]}`)},
+		"nested":      {"info", typeJSON, fill(`{"assetIds":[`, `[`, ``)},
+		"object":      {"info", typeJSON, fill(`{"albumId":{"a":0`, `,"b":0`, `}}`)},
+		"form fields": {"archive", typeForm, fill("a", "&a", "")},
+		"form IDs":    {"archive", typeForm, fill("assetIds=", ",", "")},
+	} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		w := do(p, post("/api/download/"+c.path+"?key="+testKey, c.ct, c.body))
+		runtime.ReadMemStats(&after)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("%s: got %d, want 400", name, w.Code)
+		}
+		// Everything allocated, including garbage. Reading the body takes
+		// several times its size, as its buffer grows.
+		if mb := (after.TotalAlloc - before.TotalAlloc) >> 20; mb > 80 {
+			t.Errorf("%s: allocated %d MiB", name, mb)
+		}
+	}
+}
+
+// Slow clients can't make the proxy hold many large bodies, and don't get in
+// the way of small ones or other clients.
+func TestLargeBodiesLimited(t *testing.T) {
+	up := newUpstream(t)
+	p := newTestProxy(t, up, nil)
+	target := "/api/download/info?key=" + testKey
+	small := `{"albumId":"` + testAlbum + `"}`
+	large := small + strings.Repeat(" ", 2*smallBody)
+	var wg sync.WaitGroup
+	var pipes []*io.PipeWriter
+	for range maxLargeBodies {
+		pr, pw := io.Pipe()
+		pipes = append(pipes, pw)
+		r := post(target, typeJSON, "")
+		r.Body, r.ContentLength = pr, int64(len(large))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if w := do(p, r); w.Code != http.StatusOK {
+				t.Errorf("slow body: got %d, want 200", w.Code)
+			}
+		}()
+		// Returns once more than smallBody has been read, so with the slot taken.
+		if _, err := io.WriteString(pw, large[:smallBody+2]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := post(target, typeJSON, large)
+	other.RemoteAddr = "198.51.100.1:1"
+	for what, c := range map[string]struct {
+		r    *http.Request
+		want int
+	}{
+		"one more":     {post(target, typeJSON, large), http.StatusTooManyRequests},
+		"small":        {post(target, typeJSON, small), http.StatusOK},
+		"other client": {other, http.StatusOK},
+	} {
+		if w := do(p, c.r); w.Code != c.want {
+			t.Errorf("%s: got %d, want %d", what, w.Code, c.want)
+		}
+	}
+	for _, pw := range pipes {
+		_, _ = io.WriteString(pw, large[smallBody+2:])
+		pw.Close()
+	}
+	wg.Wait()
+	if len(p.largeBodies.used) != 0 {
+		t.Errorf("slots not released: %v", p.largeBodies.used)
+	}
+	if w := do(p, post(target, typeJSON, large)); w.Code != http.StatusOK {
+		t.Errorf("afterwards: got %d, want 200", w.Code)
 	}
 }
 

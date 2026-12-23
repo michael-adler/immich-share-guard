@@ -69,6 +69,8 @@ type verdict struct {
 	// confirm answers with a page that asks the visitor to continue, instead
 	// of an error.
 	confirm bool
+	// location redirects to another path on this site, instead of an error.
+	location string
 }
 
 var allow = verdict{}
@@ -86,20 +88,30 @@ type Proxy struct {
 	routes  []*route
 	limiter *failLimiter
 	shares  *shareChecker
-	// Separate, so that stripped cookies don't hide the messages about refused
-	// requests.
-	refuseLogs, stripLogs *logLimiter
-	transport             http.RoundTripper
-	rp                    *httputil.ReverseProxy
-	spec                  atomic.Pointer[specInfo] // set by WatchSpec, nil until then
+	// Separate, so that one kind of message doesn't hide the others.
+	refuseLogs, driftLogs, errorLogs, stripLogs *logLimiter
+
+	frontEndWarned atomic.Int64 // when warnFrontEnd last logged, in Unix nanoseconds
+	largeBodies    *clientSlots
+	transport      http.RoundTripper
+	rp             *httputil.ReverseProxy
+	spec           atomic.Pointer[specInfo] // set by WatchSpec, nil until then
 
 	timeouts                   timeouts
 	specRetryMin, specRetryMax time.Duration // WatchSpec backoff
 }
 
+// maxIdleUpstream is how many idle connections to Immich are kept for reuse.
+const maxIdleUpstream = 256
+
 // New returns a proxy for cfg.Upstream. Call WatchSpec to run the drift check.
 func New(cfg Config, log *slog.Logger) *Proxy {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// All requests go to one host. By default only two of its idle connections
+	// are kept, so most requests of a gallery, or of a flood, would open a new
+	// one. This doesn't limit the connections in use.
+	transport.MaxIdleConns = maxIdleUpstream
+	transport.MaxIdleConnsPerHost = maxIdleUpstream
 	p := &Proxy{
 		cfg:       cfg,
 		log:       log,
@@ -109,7 +121,11 @@ func New(cfg Config, log *slog.Logger) *Proxy {
 		transport: transport,
 
 		refuseLogs: newLogLimiter(),
+		driftLogs:  newLogLimiter(),
+		errorLogs:  newLogLimiter(),
 		stripLogs:  newLogLimiter(),
+
+		largeBodies: newClientSlots(maxLargeBodies),
 
 		timeouts:     defaultTimeouts,
 		specRetryMin: 5 * time.Second,
@@ -130,7 +146,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer iw.extend() // for what the server still has to send
 	w = iw
 
-	info := &reqInfo{ip: p.clientIP(r)}
+	ip, problem := p.findClient(r)
+	if problem != "" {
+		p.warnFrontEnd(remoteHost(r), problem)
+	}
+	info := &reqInfo{ip: ip}
 
 	if p.limiter.blocked(info.ip) {
 		if !p.cfg.LogOnly {
@@ -165,9 +185,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p.logVerdict(v, r, info)
 	if v.status != 0 && !p.cfg.LogOnly {
-		if v.confirm {
+		switch {
+		case v.confirm:
 			writeContinue(w, r.URL.Path, v.status)
-		} else {
+		case v.location != "":
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Location", v.location)
+			w.WriteHeader(v.status)
+		default:
 			p.refuse(w, r, v.status)
 		}
 		return
@@ -197,6 +222,9 @@ func (p *Proxy) refuse(w http.ResponseWriter, r *http.Request, status int) {
 func (p *Proxy) admit(r *http.Request, info *reqInfo) verdict {
 	if info.route == nil {
 		if !isShareEntry(r.URL) {
+			if info.crossSite {
+				return admitDeepLink(r.URL.Path)
+			}
 			return allow
 		}
 		info.attempt = pageAttempt(r.URL.Path)
@@ -233,6 +261,22 @@ func (p *Proxy) admit(r *http.Request, info *reqInfo) verdict {
 	return allow
 }
 
+// admitDeepLink decides about a share page that another site opened with a URL
+// that isn't the entry page's. Immich's answer doesn't show whether the key is
+// valid. Only the web app's own requests do, and those come from this site, so
+// another site could use bad links to get its visitors blocked. A redirect to
+// the entry page, where the key counts within half of the limit, also covers
+// tracking parameters that other sites add. A link to a single asset, whose ID
+// can be wrong too, needs a click.
+func admitDeepLink(path string) verdict {
+	if entry, ok := entryPath(path); ok {
+		return verdict{status: http.StatusFound, location: entry,
+			reason: "opened from another site, redirecting to the plain share link"}
+	}
+	return verdict{status: http.StatusForbidden, confirm: true,
+		reason: "link to a single asset opened from another site, asking the visitor to continue"}
+}
+
 func (p *Proxy) logVerdict(v verdict, r *http.Request, info *reqInfo) {
 	attrs := requestAttrs(r, info.ip)
 	if v.status == 0 {
@@ -241,11 +285,20 @@ func (p *Proxy) logVerdict(v verdict, r *http.Request, info *reqInfo) {
 	}
 	attrs = append([]any{"status", v.status, "reason", truncate(v.reason, maxLogReason)}, attrs...)
 	refused := func(level slog.Level, msg string) {
-		p.logLimited(p.refuseLogs, level, msg, info.ip, attrs...)
+		l := p.refuseLogs
+		switch {
+		case v.drift:
+			l = p.driftLogs
+		case level == slog.LevelError:
+			l = p.errorLogs
+		}
+		p.logLimited(l, level, msg, info.ip, attrs...)
 	}
 	switch {
 	case v.drift && p.cfg.LogOnly:
 		refused(slog.LevelWarn, driftMsg+": would block")
+	case v.location != "" && !p.cfg.LogOnly:
+		p.log.Debug("redirected", attrs...)
 	case p.cfg.LogOnly:
 		refused(slog.LevelWarn, "would block")
 	case v.status == http.StatusTooManyRequests:
@@ -317,7 +370,7 @@ func (p *Proxy) check(r *http.Request, info *reqInfo) verdict {
 	if err != nil {
 		return reject(http.StatusBadRequest, "malformed query string")
 	}
-	if (info.api || isShareEntry(r.URL)) && r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+	if (info.api || isSharePage(path)) && r.Header.Get("Sec-Fetch-Site") == "cross-site" {
 		// Only share pages are meant to be linked to.
 		if info.api || !opensLink(r) {
 			return reject(http.StatusForbidden, "request from another site")
@@ -491,16 +544,25 @@ func (p *Proxy) checkBody(w http.ResponseWriter, r *http.Request, info *reqInfo)
 	if info.route.body == bodyUpload {
 		return p.canonUpload(r)
 	}
-	return p.canonBody(r, info.route)
+	return p.canonBody(r, info)
 }
 
-func (p *Proxy) canonBody(r *http.Request, rt *route) verdict {
+func (p *Proxy) canonBody(r *http.Request, info *reqInfo) verdict {
+	rt := info.route
 	limit := p.cfg.MaxBody
 	if rt.maxBody > 0 {
 		limit = min(limit, rt.maxBody)
 	}
 	orig := r.Body
-	raw, tooLarge, err := readLimited(orig, limit)
+	raw, tooLarge, err := readLimited(orig, min(limit, smallBody))
+	if err == nil && tooLarge && limit > smallBody {
+		if p.largeBodies.acquire(info.ip) {
+			defer p.largeBodies.release(info.ip)
+		} else if !p.cfg.LogOnly {
+			return reject(http.StatusTooManyRequests, "too many large request bodies at once")
+		}
+		raw, tooLarge, err = readLimited(unread(raw, orig), limit)
+	}
 	if err != nil {
 		return reject(bodyErrorStatus(err), "reading body: "+err.Error())
 	}
@@ -691,7 +753,7 @@ func (b *responseBody) Read(buf []byte) (int, error) {
 	if b.req.Context().Err() != nil {
 		b.p.log.Debug("client canceled", attrs...)
 	} else {
-		b.p.logLimited(b.p.refuseLogs, slog.LevelError, "response cut off", b.ip, attrs...)
+		b.p.logLimited(b.p.errorLogs, slog.LevelError, "response cut off", b.ip, attrs...)
 	}
 	// ReverseProxy cuts off the response for any error, but doesn't log this one.
 	return n, context.Canceled
@@ -707,6 +769,9 @@ func (p *Proxy) modifyResponse(resp *http.Response) error {
 		return nil
 	}
 	if !info.api {
+		// Added to any policy Immich sends, and both apply. Otherwise another
+		// site could show share pages in a frame.
+		resp.Header.Add("Content-Security-Policy", "frame-ancestors 'self'")
 		// Immich answers /share/<key> and /s/<slug> with 404 when the key or
 		// slug is invalid, and otherwise with page metadata that includes
 		// the share key. Count those 404s, or the web page would be an
@@ -797,7 +862,7 @@ func (p *Proxy) errorHandler(w http.ResponseWriter, r *http.Request, err error) 
 		ip := p.clientIP(r)
 		attrs := append([]any{"status", status, "reason", truncate(ue.Error(), maxLogReason)}, requestAttrs(r, ip)...)
 		if isFieldDrift(ue) {
-			p.logLimited(p.refuseLogs, slog.LevelWarn, driftMsg+": request body cut off", ip, attrs...)
+			p.logLimited(p.driftLogs, slog.LevelWarn, driftMsg+": request body cut off", ip, attrs...)
 		} else {
 			p.logLimited(p.refuseLogs, slog.LevelInfo, "request body cut off", ip, attrs...)
 		}
@@ -809,7 +874,7 @@ func (p *Proxy) errorHandler(w http.ResponseWriter, r *http.Request, err error) 
 		return
 	}
 	ip := p.clientIP(r)
-	p.logLimited(p.refuseLogs, slog.LevelError, "upstream error", ip, append(requestAttrs(r, ip), "err", err)...)
+	p.logLimited(p.errorLogs, slog.LevelError, "upstream error", ip, append(requestAttrs(r, ip), "err", err)...)
 	writeError(w, http.StatusBadGateway)
 }
 
@@ -862,22 +927,69 @@ func (p *Proxy) trusted(ip net.IP) bool {
 // clientIP returns the remote address, or, when the request comes from a
 // trusted proxy, the rightmost untrusted address in X-Forwarded-For.
 func (p *Proxy) clientIP(r *http.Request) string {
+	ip, _ := p.findClient(r)
+	return ip
+}
+
+// findClient is like clientIP, but also returns a problem if the result may be
+// a front end's address instead of the client's.
+func (p *Proxy) findClient(r *http.Request) (ip, problem string) {
 	host := remoteHost(r)
+	hops := forwardedValues(r.Header, "X-Forwarded-For")
 	if !p.trusted(net.ParseIP(host)) {
-		return host
+		if len(hops) > 0 {
+			problem = "X-Forwarded-For ignored, because the sender isn't in " + trustedSetting
+		}
+		return host, problem
 	}
-	for _, hop := range slices.Backward(forwardedValues(r.Header, "X-Forwarded-For")) {
-		ip := net.ParseIP(hop)
+	problem = "no usable X-Forwarded-For from a proxy in " + trustedSetting
+	for _, hop := range slices.Backward(hops) {
+		ip := parseHop(hop)
 		if ip == nil {
 			break
 		}
 		if !p.trusted(ip) {
-			return ip.String()
+			return ip.String(), ""
 		}
-		host = ip.String()
+		host, problem = ip.String(), ""
 	}
-	return host
+	return host, problem
 }
+
+const trustedSetting = "SHARE_GUARD_TRUSTED_PROXIES"
+
+// parseHop parses an X-Forwarded-For entry, to which some proxies add the
+// port. It returns nil if there is no valid address.
+func parseHop(hop string) net.IP {
+	if ip := net.ParseIP(hop); ip != nil {
+		return ip
+	}
+	if host, _, err := net.SplitHostPort(hop); err == nil {
+		return net.ParseIP(host)
+	}
+	if inner, ok := strings.CutPrefix(hop, "["); ok {
+		if inner, ok = strings.CutSuffix(inner, "]"); ok {
+			return net.ParseIP(inner)
+		}
+	}
+	return nil
+}
+
+// warnFrontEnd logs a problem from findClient, but only once in a while,
+// because clients that can reach the proxy directly can cause it. If a front
+// end isn't recognized, all its visitors share one failure limit, so any of
+// them can get all of them blocked.
+func (p *Proxy) warnFrontEnd(peer, problem string) {
+	now := time.Now().UnixNano()
+	last := p.frontEndWarned.Load()
+	if last != 0 && now-last < int64(frontEndWarnInterval) || !p.frontEndWarned.CompareAndSwap(last, now) {
+		return
+	}
+	p.log.Warn("can't tell visitors apart if this is the front end: they would all be blocked together",
+		"peer", peer, "problem", problem)
+}
+
+const frontEndWarnInterval = time.Hour
 
 // Share entry pages, which Immich validates itself: /share/<key> or
 // /s/<slug>, with no further segments and no query. Deeper paths and query
@@ -889,9 +1001,27 @@ func isShareEntry(u *url.URL) bool {
 	return u.RawQuery == "" && reShareEntry.MatchString(u.Path)
 }
 
+// A share page in any form. Those that aren't entry pages get a 404 status, but
+// the page still contains the web app, which then requests the share.
+var reSharePage = regexp.MustCompile(`^(/(?:share|s)/[^/]+)(?:/|$)`)
+
+func isSharePage(path string) bool { return reSharePage.MatchString(path) }
+
+// entryPath returns the entry page for a share page's path. It reports false if
+// the page shows a single asset, which the entry page wouldn't.
+func entryPath(path string) (string, bool) {
+	entry := reSharePage.FindStringSubmatch(path)[1]
+	rest := strings.TrimSuffix(strings.TrimPrefix(path, entry), "/")
+	return entry, rest == "" || rest == "/photos"
+}
+
+// These also match misspelled paths, such as //share/<key>, which are refused
+// but logged.
 var (
-	reShareInPath = regexp.MustCompile(`^/share/([A-Za-z0-9_-]{6})[A-Za-z0-9_-]*`)
-	reSlugInPath  = regexp.MustCompile(`^/s/[^/]+`)
+	reShareInPath = regexp.MustCompile(`(?i)^(/+share/+[A-Za-z0-9_-]{6})[A-Za-z0-9_-]*`)
+	reSlugInPath  = regexp.MustCompile(`(?i)^(/+s/+)[^/]+`)
+	// Anything as long as a share key. UUIDs are shorter.
+	reLongToken = regexp.MustCompile(`([A-Za-z0-9_-]{6})[A-Za-z0-9_-]{34,}`)
 )
 
 // Query parameters removed from logged URLs. Slugs are short and often
@@ -902,8 +1032,9 @@ var redactedQuery = append([]string{"password", "slug"}, strippedQuery...)
 // contain usable ones, and limits the length. It is also used before
 // sanitizeRequest has run.
 func redactURL(u *url.URL) string {
-	path := reShareInPath.ReplaceAllString(u.Path, "/share/$1...")
-	path = reSlugInPath.ReplaceAllString(path, "/s/<redacted>")
+	path := reShareInPath.ReplaceAllString(u.Path, "$1...")
+	path = reSlugInPath.ReplaceAllString(path, "$1<redacted>")
+	path = reLongToken.ReplaceAllString(path, "$1...")
 	if u.RawQuery == "" {
 		return truncate(path, maxLogURL)
 	}
@@ -919,5 +1050,5 @@ func redactURL(u *url.URL) string {
 			q.Set(name, "<redacted>")
 		}
 	}
-	return truncate(path+"?"+q.Encode(), maxLogURL)
+	return truncate(path+"?"+reLongToken.ReplaceAllString(q.Encode(), "$1..."), maxLogURL)
 }
