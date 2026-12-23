@@ -102,6 +102,8 @@ const (
 	// accessShare requires a share whose content is accessible with the
 	// visitor's share cookie (see sharecheck.go). It is the zero value, so it
 	// applies unless a route says otherwise.
+	//
+	//lint:ignore U1000 admit handles it in its default case, so that an unknown value fails closed
 	accessShare access = iota
 	// accessLogin requires a share that exists. Immich checks the password in
 	// the request, so it waits for a turn at the share's gate (see gate.go).

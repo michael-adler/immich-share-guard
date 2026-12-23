@@ -6,7 +6,11 @@ The proxy itself. `cmd/immich-share-guard` reads the settings, builds a
 | Path | Contents |
 |---|---|
 | `config.go` | `Config` and its defaults |
-| `proxy.go` | Request handling, credential stripping, response rewriting |
+| `proxy.go` | Request handling: the order of the checks, and forwarding |
+| `check.go` | Checks against the allowlist, and credential stripping |
+| `client.go` | The client's address, and what the front end reports |
+| `response.go` | Response rewriting and error responses |
+| `redact.go` | Request details for log messages, without credentials |
 | `routes.go` | The allowlist: routes, parameters and validators |
 | `body.go` | Request body validation and re-encoding |
 | `upload.go` | Upload validation and re-encoding |
@@ -27,6 +31,7 @@ The proxy itself. `cmd/immich-share-guard` reads the settings, builds a
 | `cookies_test.go` | Tests of the signed cookies |
 | `guess_test.go` | Tests of what guessing does to the attacker and to other visitors |
 | `loglimit_test.go` | Tests of the log limits |
+| `redact_test.go` | Tests of what is logged of long URLs |
 | `scrub_test.go` | Tests of the JSON rewriting |
 | `drift_test.go` | Tests of the drift check and reviewed shapes |
 | `helpers_test.go` | Shared test helpers: a fake Immich upstream and test proxies |

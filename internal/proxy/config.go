@@ -15,7 +15,7 @@ type Config struct {
 	AllowSlugs     bool          // allow custom-URL shares (/s/<slug>)
 	AllowUpload    bool          // allow uploads to shares that permit them
 	TrustedProxies []*net.IPNet  // peers whose X-Forwarded-* headers are trusted
-	ShareCheckTTL  time.Duration // cache lifetime of share password checks
+	ShareCheckTTL  time.Duration // cache lifetime of successful share checks
 	MaxBody        int64         // validated request bodies
 	MaxScrubBody   int64         // rewritten JSON responses
 	MaxUpload      int64         // uploaded files (0: no limit)

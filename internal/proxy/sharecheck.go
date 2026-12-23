@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +51,16 @@ func queryShare(q url.Values) share {
 		}
 	}
 	return share{}
+}
+
+// Share entry pages, on which Immich's status shows whether the share exists: /share/<key> or
+// /s/<slug>, with no further segments and no query. Deeper paths and query
+// strings get a 404 status from Immich even for valid shares, because it
+// matches the rest of the URL as part of the key.
+var reShareEntry = regexp.MustCompile(`^/(share|s)/[^/]+$`)
+
+func isShareEntry(u *url.URL) bool {
+	return u.RawQuery == "" && reShareEntry.MatchString(u.Path)
 }
 
 // pageShare returns the share whose entry page u is (see isShareEntry).
@@ -96,7 +107,7 @@ const maxCheckCache = 10_000
 func newShareChecker(upstream *url.URL, transport http.RoundTripper, ttl time.Duration) *shareChecker {
 	return &shareChecker{
 		upstream: upstream,
-		client: &http.Client{Transport: transport, Timeout: 15 * time.Second,
+		client: &http.Client{Transport: transport, Timeout: maxAnswer,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		ttl:      ttl,
 		negTTL:   min(ttl, 10*time.Second),

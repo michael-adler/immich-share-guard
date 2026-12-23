@@ -57,7 +57,7 @@ The proxy narrows what reaches Immich:
   sends nothing for a minute in the middle of one is disconnected. So is one
   that stops receiving a response for 5 minutes. A login body must arrive within
   10 seconds. One client can send only 2 bodies over 64 KB at once, not counting
-  uploads. Repeated asset IDs in a download are removed, because Immich would
+  uploads, and each must arrive within about a minute. Repeated asset IDs in a download are removed, because Immich would
   add the file to the archive again for each one.
 - **Uploads checked.** With `SHARE_GUARD_ALLOW_UPLOAD`, only the form fields
   the share page sends are accepted. A sidecar file, visibility, custom
@@ -103,7 +103,10 @@ The proxy narrows what reaches Immich:
   goes to the client with the fewest wrong guesses in about a day, so guests go
   before an attacker, even after a typo. To delay them further, the attacker
   needs a new address for every 10 seconds. An IPv6 /56 counts as one address.
-  Guests who share an address with the attacker may have to wait longer. After
+  Guests who share an address with the attacker, for example behind the same NAT,
+  can't be told apart from them. If the attacker keeps many requests waiting, those
+  guests may not be able to log in to that share until the attack ends, except from
+  another network. After
   30 seconds a visitor gets a 429 and has to try again. Up to 1000 requests can
   wait for each share, so filling the line takes far more addresses than the 256
   of an IPv6 /48. Visitors who have logged in aren't affected, and neither are
@@ -296,6 +299,10 @@ needs to:
   open the shares. The examples show how.
 - allow long pauses in large zip downloads (`ProxyTimeout` in Apache,
   `write_idle` in Caddy).
+- handle many open requests at once. Those that wait for a turn to log in or to
+  open a custom URL stay open for up to 30 seconds, and someone guessing can cause
+  many of them. Apache allows only a few hundred by default, so consider raising
+  `MaxRequestWorkers`.
 
 Run the proxy with the front end's address as the only trusted proxy:
 
@@ -316,9 +323,8 @@ front ends (Apache among them) append to a value the client sent. It ignores
 those headers from anyone not in `SHARE_GUARD_TRUSTED_PROXIES`.
 
 If that setting doesn't include the front end, or the front end doesn't send
-`X-Forwarded-For`, all visitors count as one client. One of them can then make
-the others wait much longer for a turn to log in, and hide log messages about
-them. The proxy then logs `can't tell visitors
+`X-Forwarded-For`, all visitors count as one client. One of them can then
+keep the others from logging in, and hide log messages about them. The proxy then logs `can't tell visitors
 apart`, at most once an hour. A request sent directly to the proxy, for example
 with `curl` on the same host, causes that message too.
 

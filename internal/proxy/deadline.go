@@ -19,11 +19,18 @@ import (
 type timeouts struct {
 	idle   time.Duration // waiting for more of a body
 	login  time.Duration // receiving all of a login's body (0: no limit)
+	large  time.Duration // receiving the rest of a large body (0: no limit)
 	refuse time.Duration // what the server may spend on the rest of a refused body
+	answer time.Duration // waiting for Immich to answer a login (0: no limit)
 	write  time.Duration // waiting for the client to take one write of a response
 }
 
-var defaultTimeouts = timeouts{idle: time.Minute, login: 10 * time.Second, refuse: 5 * time.Second, write: 5 * time.Minute}
+// maxAnswer is how long Immich may take to answer a question about a share or a
+// login. Others can be waiting for the turn that it holds.
+const maxAnswer = 15 * time.Second
+
+var defaultTimeouts = timeouts{idle: time.Minute, login: 10 * time.Second, large: time.Minute,
+	refuse: 5 * time.Second, answer: maxAnswer, write: 5 * time.Minute}
 
 // setReadDeadline limits reads from the client to d from now, or removes the
 // limit if d is 0. The only error is that w doesn't support deadlines, which

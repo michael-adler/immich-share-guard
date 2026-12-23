@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 )
 
@@ -411,4 +412,102 @@ func (c *clientSlots) release(ip string) {
 	if c.used[client]--; c.used[client] <= 0 {
 		delete(c.used, client)
 	}
+}
+
+// checkBody validates the request's body and replaces it with a canonical
+// version. If that fails, the original body is restored, so log-only mode can
+// forward it. It must run after admit. Otherwise a client without a valid
+// share key could make the proxy buffer large bodies. The exception is a login,
+// whose body is read before the share check (see ServeHTTP). It is small, and has
+// a limit on the total time.
+func (p *Proxy) checkBody(w http.ResponseWriter, r *http.Request, info *reqInfo) verdict {
+	if info.route == nil || info.route.body == bodyNone {
+		return allow
+	}
+	info.body = &idleBody{ReadCloser: r.Body, w: w, limit: p.timeouts.idle}
+	if info.route.access == accessLogin && p.timeouts.login > 0 {
+		info.body.until = time.Now().Add(p.timeouts.login)
+	}
+	r.Body = info.body
+	if info.route.body == bodyUpload {
+		return p.canonUpload(r)
+	}
+	return p.canonBody(r, info)
+}
+
+func (p *Proxy) canonBody(r *http.Request, info *reqInfo) verdict {
+	rt := info.route
+	limit := p.cfg.MaxBody
+	if rt.maxBody > 0 {
+		limit = min(limit, rt.maxBody)
+	}
+	orig := r.Body
+	raw, tooLarge, err := readLimited(orig, min(limit, smallBody))
+	if err == nil && tooLarge && limit > smallBody {
+		if p.largeBodies.acquire(info.ip) {
+			defer p.largeBodies.release(info.ip)
+		} else if !p.cfg.LogOnly {
+			return reject(http.StatusTooManyRequests, "too many large request bodies at once")
+		}
+		if p.timeouts.large > 0 && !p.cfg.LogOnly {
+			// Others with the same address may need the slot.
+			info.body.until = time.Now().Add(p.timeouts.large)
+		}
+		raw, tooLarge, err = readLimited(unread(raw, orig), limit)
+	}
+	if err != nil {
+		return reject(bodyErrorStatus(err), "reading body: "+err.Error())
+	}
+	r.Body = unread(raw, orig) // for log-only mode, if the body is rejected
+	if tooLarge {
+		return reject(http.StatusRequestEntityTooLarge, "body too large")
+	}
+	canon, ct, err := rt.bodyFn(raw, r.Header.Get("Content-Type"))
+	if err != nil {
+		return rejectBody("body", err)
+	}
+	setBody(r, &sentBody{canon, orig}, int64(len(canon)), ct)
+	return allow
+}
+
+type readCloser struct {
+	io.Reader
+	io.Closer
+}
+
+// sentBody is a body in memory. It lets go of the data once all of it has been
+// read, because the request exists until the response has been sent, and a
+// download can take hours.
+type sentBody struct {
+	rest []byte
+	io.Closer
+}
+
+func (b *sentBody) Read(p []byte) (int, error) {
+	if len(b.rest) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, b.rest)
+	if b.rest = b.rest[n:]; len(b.rest) == 0 {
+		b.rest = nil
+	}
+	return n, nil
+}
+
+// unread returns body with head, which was already read from it, put back.
+func unread(head []byte, body io.ReadCloser) io.ReadCloser {
+	return readCloser{io.MultiReader(bytes.NewReader(head), body), body}
+}
+
+// setBody replaces the request's body. length is -1 if it isn't known.
+func setBody(r *http.Request, body io.ReadCloser, length int64, contentType string) {
+	r.Body = body
+	r.ContentLength = length
+	r.TransferEncoding = nil
+	r.Header.Del("Content-Length")
+	r.Header.Set("Content-Type", contentType)
+}
+
+func hasBody(r *http.Request) bool {
+	return r.ContentLength > 0 || len(r.TransferEncoding) > 0
 }

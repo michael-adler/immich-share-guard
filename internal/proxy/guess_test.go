@@ -5,6 +5,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -240,6 +241,62 @@ func TestFailedLoginsDontCount(t *testing.T) {
 	recovered.Store(true)
 	if w := do(p, loginRequest("key="+testKey, "hunter2")); w.Code != http.StatusCreated {
 		t.Errorf("got %d", w.Code)
+	}
+}
+
+// Logins that Immich never answers don't keep their turns.
+func TestUnansweredLogins(t *testing.T) {
+	p, up, _ := newAttackedProxy(t, time.Hour)
+	p.timeouts.answer = 200 * time.Millisecond
+	do(p, get("/share/"+testKey))
+	respond := up.respond
+	up.respond = func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") == "hang" {
+			<-r.Context().Done()
+			return
+		}
+		respond(w, r)
+	}
+	var wg sync.WaitGroup
+	for range p.slugs.pace.attempts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := loginRequest("key="+testKey, "x")
+			r.Header.Set("Accept", "hang")
+			if w := do(p, r); w.Code != http.StatusBadGateway {
+				t.Errorf("unanswered login: got %d, want 502", w.Code)
+			}
+		}()
+	}
+	g := p.passwords.get(share{"key", testKey})
+	waitFor(t, "all to have a turn", func() bool { return g.used() == p.slugs.pace.attempts })
+	if w := do(p, loginRequest("key="+testKey, "hunter2")); w.Code != http.StatusCreated {
+		t.Errorf("login: got %d", w.Code)
+	}
+	wg.Wait()
+}
+
+// The limit is only for the start of the answer. For a share of many single
+// photos it is long, and a slow client may need more time to receive it.
+func TestSlowLoginAnswer(t *testing.T) {
+	const limit = 200 * time.Millisecond
+	up := newUpstream(t)
+	up.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", typeJSON)
+		if r.Method != http.MethodPost {
+			return
+		}
+		_, _ = io.WriteString(w, `{"assets":[`)
+		_ = http.NewResponseController(w).Flush()
+		time.Sleep(3 * limit)
+		_, _ = io.WriteString(w, `1]}`)
+	}
+	p := newTestProxy(t, up, nil)
+	p.timeouts.answer = limit
+	w := do(p, loginRequest("key="+testKey, "x"))
+	if w.Code != http.StatusOK || w.Body.String() != `{"assets":[1]}` {
+		t.Errorf("got %d %q", w.Code, w.Body)
 	}
 }
 

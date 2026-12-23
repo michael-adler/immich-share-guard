@@ -305,6 +305,62 @@ func TestSlowLogins(t *testing.T) {
 	}
 }
 
+// Large bodies that arrive slowly lose their slots, which others with the same
+// address may need.
+func TestSlowLargeBodies(t *testing.T) {
+	p := newTestProxy(t, newUpstream(t), nil)
+	p.timeouts = timeouts{idle: time.Hour, large: time.Second, refuse: 100 * time.Millisecond}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+	path := "/api/download/info?key=" + testKey
+	large := `{"albumId":"` + testAlbum + `"}` + strings.Repeat(" ", 2*smallBody)
+	send := func() int {
+		t.Helper()
+		resp, err := srv.Client().Post(srv.URL+path, typeJSON, strings.NewReader(large))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	var conns []net.Conn
+	for range maxLargeBodies {
+		c, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		_, _ = io.WriteString(c, postHead(path, typeJSON, len(large))+"\r\n\r\n"+large[:smallBody+2])
+		conns = append(conns, c)
+		go func() { // keep sending
+			for {
+				time.Sleep(50 * time.Millisecond)
+				if _, err := io.WriteString(c, " "); err != nil {
+					return
+				}
+			}
+		}()
+	}
+	waitFor(t, "the slots to be taken", func() bool {
+		p.largeBodies.mu.Lock()
+		defer p.largeBodies.mu.Unlock()
+		return p.largeBodies.used["127.0.0.1"] == maxLargeBodies
+	})
+	for _, c := range conns {
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusRequestTimeout {
+			t.Errorf("slow body: got %d, want 408", resp.StatusCode)
+		}
+	}
+	if got := send(); got != http.StatusOK {
+		t.Errorf("large body afterwards: got %d, want 200", got)
+	}
+}
+
 // After a body times out, the server cancels everything else on the connection.
 // It must be closed, or a front end would reuse it for other visitors, who would
 // get empty responses.
