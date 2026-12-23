@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -302,5 +303,59 @@ func TestSlowLogins(t *testing.T) {
 	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("slow logins lasted %v", d)
+	}
+}
+
+// After a body times out, the server cancels everything else on the connection.
+// It must be closed, or a front end would reuse it for other visitors, who would
+// get empty responses.
+func TestTimedOutConnectionClosed(t *testing.T) {
+	const length = 1000
+	for path, tm := range map[string]timeouts{
+		"/api/shared-links/login": {idle: time.Hour, login: 200 * time.Millisecond, refuse: 5 * time.Second},
+		"/api/download/info":      {idle: 200 * time.Millisecond, refuse: 5 * time.Second},
+	} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			p := newTestProxy(t, newUpstream(t), nil)
+			p.timeouts = tm
+			srv := httptest.NewServer(p)
+			defer srv.Close()
+			c, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+			_, _ = io.WriteString(c, postHead(path+"?key="+testKey, typeJSON, length)+"\r\n\r\n{")
+			time.Sleep(400 * time.Millisecond)
+			// The rest arrives after all, so the connection looks reusable.
+			_, _ = io.WriteString(c, strings.Repeat(" ", length-1))
+			br := bufio.NewReader(c)
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			if resp.StatusCode != http.StatusRequestTimeout || !resp.Close {
+				t.Errorf("got %d, close %v, want 408 and close", resp.StatusCode, resp.Close)
+			}
+			_, _ = io.WriteString(c, "GET /api/server/config HTTP/1.1\r\nHost: x\r\n\r\n")
+			if resp, err := http.ReadResponse(br, nil); err == nil {
+				b, _ := io.ReadAll(resp.Body)
+				t.Errorf("next visitor on the connection got %d with %q", resp.StatusCode, b)
+			}
+		})
+	}
+}
+
+// A canceled request must never look like an empty success.
+func TestCanceledRequestNotEmptySuccess(t *testing.T) {
+	p := newTestProxy(t, newUpstream(t), nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w := do(p, get("/api/server/config").WithContext(ctx))
+	if w.Code != http.StatusBadGateway || w.Header().Get("Connection") != "close" {
+		t.Errorf("got %d, Connection %q, want 502, close", w.Code, w.Header().Get("Connection"))
 	}
 }

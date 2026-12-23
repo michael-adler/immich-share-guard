@@ -183,6 +183,11 @@ func (p *Proxy) refuse(w http.ResponseWriter, r *http.Request, status int) {
 	if hasBody(r) {
 		setReadDeadline(w, p.timeouts.refuse)
 	}
+	if status == http.StatusRequestTimeout {
+		// After a read has timed out, the server cancels every later request on
+		// the connection, and a front end may use it for other visitors.
+		w.Header().Set("Connection", "close")
+	}
 	writeError(w, status)
 }
 
@@ -778,8 +783,11 @@ func (p *Proxy) errorHandler(w http.ResponseWriter, r *http.Request, err error) 
 	}
 	if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
 		// The client went away, e.g. it scrolled past a timeline bucket or
-		// seeked in a video. Nothing to report and nobody to answer.
+		// seeked in a video. Nothing to report. Normally nobody gets this answer,
+		// but without one the server would send an empty 200.
 		p.log.Debug("client canceled", "method", r.Method, "url", redactURL(r.URL))
+		w.Header().Set("Connection", "close")
+		writeError(w, http.StatusBadGateway)
 		return
 	}
 	// The transport returns errors from reading the request body unchanged.
