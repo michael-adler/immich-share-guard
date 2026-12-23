@@ -24,7 +24,7 @@ func newTestLimiter(limit int) (*failLimiter, *clock) {
 // length.
 func failUntilBlocked(l *failLimiter) (int, time.Duration) {
 	for n := 1; ; n++ {
-		if b := l.fail(testIP, nil); b != nil {
+		if b := l.fail(testIP, attempt{}); b != nil {
 			return n, b.length
 		}
 	}
@@ -77,7 +77,7 @@ func TestGuessesPerDay(t *testing.T) {
 			total := 0
 			for ; c.t.Before(start.Add(days * failDay)); c.t = c.t.Add(gap) {
 				for !l.blocked(testIP) && l.room(l.entry(scope{testIP, limit})) > keep {
-					l.fail(testIP, nil)
+					l.fail(testIP, attempt{})
 					perDay[int(c.t.Sub(start)/failDay)]++
 					total++
 				}
@@ -129,7 +129,7 @@ func TestOccasionalFailuresForgiven(t *testing.T) {
 	l, c := newTestLimiter(30)
 	for day := range 365 {
 		for range 25 {
-			if l.fail(testIP, nil) != nil {
+			if l.fail(testIP, attempt{}) != nil {
 				t.Fatalf("blocked on day %d", day)
 			}
 		}
@@ -147,7 +147,7 @@ func TestBurstBlocksOnce(t *testing.T) {
 	l, c := newTestLimiter(5)
 	blocks := 0
 	for range 100 {
-		if l.fail(testIP, nil) != nil {
+		if l.fail(testIP, attempt{}) != nil {
 			blocks++
 		}
 	}
@@ -163,9 +163,9 @@ func TestBurstBlocksOnce(t *testing.T) {
 func TestLimitDisabled(t *testing.T) {
 	l, _ := newTestLimiter(0)
 	for range 100 {
-		l.fail(testIP, nil)
+		l.fail(testIP, attempt{})
 	}
-	if _, ok, _ := l.reserve(testIP, nil, places{}); !ok || l.blocked(testIP) {
+	if _, ok, _ := l.reserve(testIP, attempt{}, places{}); !ok || l.blocked(testIP) {
 		t.Error("limit 0 should disable the limit")
 	}
 }
@@ -187,11 +187,11 @@ func TestIPv6LargerNetworks(t *testing.T) {
 			for i := range 256 {
 				ip := fmt.Sprintf(c.format, i)
 				for range perAddress {
-					got, ok, _ := l.reserve(ip, nil, places{})
+					got, ok, _ := l.reserve(ip, attempt{}, places{})
 					if !ok {
 						break
 					}
-					if b := l.fail(ip, nil); b != nil {
+					if b := l.fail(ip, attempt{}); b != nil {
 						last = b
 					}
 					l.release(ip, got)
@@ -224,7 +224,7 @@ func TestIPv6PendingLargerNetwork(t *testing.T) {
 	l, _ := newTestLimiter(5)
 	n := 0
 	for i := range 1000 {
-		if _, ok, _ := l.reserve(fmt.Sprintf("2001:db8:1:%x::1", i), nil, places{}); ok {
+		if _, ok, _ := l.reserve(fmt.Sprintf("2001:db8:1:%x::1", i), attempt{}, places{}); ok {
 			n++
 		}
 	}
@@ -246,11 +246,11 @@ func TestIPv6CountedTokens(t *testing.T) {
 	for i := range guesses {
 		guesses[i][0] = byte(i + 1)
 	}
-	if b := l.fail(ip, guesses); b != nil {
+	if b := l.fail(ip, attempt{tokens: guesses}); b != nil {
 		t.Fatalf("blocked: %v", b)
 	}
 	c.t = c.t.Add(6 * time.Hour)
-	got, ok, b := l.reserve(ip, guesses, places{})
+	got, ok, b := l.reserve(ip, attempt{tokens: guesses}, places{})
 	if want := (places{1, 20, 20}); !ok || b != nil || got != want {
 		t.Errorf("reserved %v, %v, block %v, want %v", got, ok, b, want)
 	}
@@ -266,7 +266,7 @@ func TestIPv6PackedCookies(t *testing.T) {
 		guesses[i][0] = byte(i + 1)
 	}
 	for i := range 0x10000 {
-		l.reserve(fmt.Sprintf("2001:db8:1:%x::1", i), guesses, places{})
+		l.reserve(fmt.Sprintf("2001:db8:1:%x::1", i), attempt{tokens: guesses}, places{})
 	}
 	if !l.blocked("2001:db8:1:ffff::1") {
 		t.Error("the /48 isn't blocked")

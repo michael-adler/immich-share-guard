@@ -18,11 +18,12 @@ import (
 // timeouts are the limits. Tests shorten them.
 type timeouts struct {
 	idle   time.Duration // waiting for more of a body
+	login  time.Duration // receiving all of a login's body (0: no limit)
 	refuse time.Duration // what the server may spend on the rest of a refused body
 	write  time.Duration // waiting for the client to take one write of a response
 }
 
-var defaultTimeouts = timeouts{idle: time.Minute, refuse: 5 * time.Second, write: 5 * time.Minute}
+var defaultTimeouts = timeouts{idle: time.Minute, login: 10 * time.Second, refuse: 5 * time.Second, write: 5 * time.Minute}
 
 // setReadDeadline limits reads from the client to d from now, or removes the
 // limit if d is 0. The only error is that w doesn't support deadlines, which
@@ -35,12 +36,14 @@ func setReadDeadline(w http.ResponseWriter, d time.Duration) {
 	_ = http.NewResponseController(w).SetReadDeadline(t)
 }
 
-// idleBody is a request body whose reads each fail after a time limit. There is
-// no limit on the total, so a slow client that keeps sending isn't cut off.
+// idleBody is a request body whose reads each fail after a time limit. Unless
+// until is set, there is no limit on the total, so a slow client that keeps
+// sending isn't cut off.
 type idleBody struct {
 	io.ReadCloser
 	w     http.ResponseWriter
 	limit time.Duration
+	until time.Time // when the whole body must have arrived, if set
 
 	timedOut atomic.Bool // a read failed because of the limit
 
@@ -66,6 +69,9 @@ func (b *idleBody) Read(p []byte) (int, error) {
 func (b *idleBody) setDeadline(d time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if d > 0 && !b.until.IsZero() {
+		d = max(min(d, time.Until(b.until)), 1)
+	}
 	if !b.closed {
 		setReadDeadline(b.w, d)
 	}

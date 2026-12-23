@@ -163,20 +163,29 @@ func decodeChecked(raw []byte, policy *bodyPolicy, v any) error {
 	return nil
 }
 
-func checkUUIDs(ids []string) error {
+// canonUUIDs validates asset IDs and returns them in lower case, without
+// repeats. Immich adds a file to a zip archive each time its ID is listed, so
+// repeats could make a huge archive from a single photo.
+func canonUUIDs(ids []string) ([]string, error) {
 	if len(ids) > maxAssetIDs {
-		return fmt.Errorf("too many asset IDs (%d)", len(ids))
+		return nil, fmt.Errorf("too many asset IDs (%d)", len(ids))
 	}
+	var out []string
+	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		if !vUUID(id) {
-			return fmt.Errorf("invalid asset ID %q", truncate(id, 40))
+			return nil, fmt.Errorf("invalid asset ID %q", truncate(id, 40))
+		}
+		if id = strings.ToLower(id); !seen[id] {
+			seen[id] = true
+			out = append(out, id)
 		}
 	}
-	return nil
+	return out, nil
 }
 
 // canonJSON returns a bodyFn for a JSON body with T's fields. validate checks
-// the decoded values.
+// the decoded values, and may replace them with canonical ones.
 func canonJSON[T any](policy *bodyPolicy, validate func(*T) error) bodyFn {
 	return func(raw []byte, contentType string) ([]byte, string, error) {
 		if mediaType(contentType) != typeJSON {
@@ -207,14 +216,14 @@ func (b *loginBody) validate() error {
 	return nil
 }
 
-func (b *downloadInfoBody) validate() error {
+func (b *downloadInfoBody) validate() (err error) {
 	if b.AlbumID == nil && len(b.AssetIDs) == 0 {
 		return errors.New("need albumId or assetIds")
 	}
 	if b.AlbumID != nil && !vUUID(*b.AlbumID) {
 		return errors.New("invalid albumId")
 	}
-	if err := checkUUIDs(b.AssetIDs); err != nil {
+	if b.AssetIDs, err = canonUUIDs(b.AssetIDs); err != nil {
 		return err
 	}
 	if b.ArchiveSize != nil && *b.ArchiveSize < 1 {
@@ -223,11 +232,11 @@ func (b *downloadInfoBody) validate() error {
 	return nil
 }
 
-func (b *downloadArchiveBody) validate() error {
+func (b *downloadArchiveBody) validate() (err error) {
 	if len(b.AssetIDs) == 0 {
 		return errors.New("assetIds missing")
 	}
-	if err := checkUUIDs(b.AssetIDs); err != nil {
+	if b.AssetIDs, err = canonUUIDs(b.AssetIDs); err != nil {
 		return err
 	}
 	if b.ArchiveName != nil {

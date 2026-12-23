@@ -15,7 +15,10 @@
 // token in a denied cookie counts as a failure. It counts only once until the
 // IP is blocked or all its failures are forgiven, so a visitor who has unlocked
 // other shares isn't charged for them on every request. A denied request
-// always counts at least once.
+// counts at least once, unless it repeats a denied key and cookie, which tests
+// nothing new. Otherwise a gallery left open would block its visitor when the
+// share expires. Requests that test something else, such as a password or an
+// asset ID, always count.
 //
 // IPv6 clients are counted per /64, the smallest block an ISP normally
 // assigns, so rotating addresses within it doesn't reset the count. Many ISPs
@@ -64,8 +67,14 @@ type block struct {
 	length  time.Duration
 }
 
-// guess is the hash of a share token.
+// guess is a hash that identifies something a request tests.
 type guess [32]byte
+
+// attempt is what a request tests. The zero value always counts once.
+type attempt struct {
+	id     guess   // the share key or slug with the cookie, zero if it tests something else
+	tokens []guess // in the cookie
+}
 
 // failLimiter implements the limit. It is safe for concurrent use.
 type failLimiter struct {
@@ -83,7 +92,7 @@ type failEntry struct {
 	// clearAt is when all failures will have been forgiven. Each failure
 	// moves it forward by perFailure.
 	clearAt time.Time
-	counted map[guess]bool // tokens already counted
+	counted map[guess]bool // attempts and tokens already counted
 	// blockedUntil is the end of the latest block, and nextBlock the length
 	// of the next one, before allowing for the time since then.
 	blockedUntil time.Time
@@ -224,13 +233,16 @@ func (l *failLimiter) room(e *failEntry) int {
 	return e.limit - int(used)
 }
 
-// cost returns how many failures a denied request with these guesses adds.
-func (e *failEntry) cost(guesses []guess) int {
+// cost returns how many failures a adds if it is denied.
+func (e *failEntry) cost(a attempt) int {
 	n := 0
-	for _, g := range guesses {
+	for _, g := range a.tokens {
 		if !e.counted[g] {
 			n++
 		}
+	}
+	if n == 0 && e.counted[a.id] { // the zero id is never stored
+		return 0
 	}
 	return max(n, 1)
 }
@@ -242,11 +254,11 @@ func (e *failEntry) cost(guesses []guess) int {
 // can differ between scopes, because larger ones forgive failures, and so
 // forget counted tokens, sooner.
 //
-// If the request has more guesses than the IP has failures left, even with
+// If the request has more tokens than the IP has failures left, even with
 // nothing pending, the IP is blocked, and the block is returned.
 // Otherwise a visitor with that many shares unlocked would be refused until
 // enough failures are forgiven, which can take longer than a block.
-func (l *failLimiter) reserve(ip string, guesses []guess, held places) (got places, ok bool, blocked *block) {
+func (l *failLimiter) reserve(ip string, a attempt, held places) (got places, ok bool, blocked *block) {
 	if !l.enabled() {
 		return held, true, nil
 	}
@@ -261,12 +273,12 @@ func (l *failLimiter) reserve(ip string, guesses []guess, held places) (got plac
 	want, crowded := held, false
 	for i, s := range scopes {
 		e := l.peek(s)
-		n, room := e.cost(guesses), l.room(e)
+		n, room := e.cost(a), l.room(e)
 		if n > room {
 			blocked = &block{s.key, l.entry(s).block(now)}
 			// Counts for the larger networks, or one client could fill the
 			// table with blocked /64s (see maxFailEntries).
-			if b := l.count(scopes[i+1:], nil); b != nil {
+			if b := l.count(scopes[i+1:], attempt{}); b != nil {
 				blocked = b
 			}
 			return held, false, blocked
@@ -285,6 +297,22 @@ func (l *failLimiter) reserve(ip string, guesses []guess, held places) (got plac
 	return want, true, nil
 }
 
+// overHalf reports whether failures, with those that pending requests may add,
+// exceed half the limit in any of ip's networks.
+func (l *failLimiter) overHalf(ip string) bool {
+	if !l.enabled() {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, s := range l.scopes(ip) {
+		if used := s.limit - l.room(l.peek(s)); used+l.pending[s.key] > s.limit/2 {
+			return true
+		}
+	}
+	return false
+}
+
 func (l *failLimiter) release(ip string, held places) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -295,22 +323,22 @@ func (l *failLimiter) release(ip string, held places) {
 	}
 }
 
-// fail counts a failed request that tested guesses. If that blocks a network,
+// fail counts a denied request that tested a. If that blocks a network,
 // it returns the block, the largest one if there are several, and otherwise
 // nil. Requests that were already running when a network was blocked don't
 // count for it, or one burst of failures could cause several blocks.
-func (l *failLimiter) fail(ip string, guesses []guess) *block {
+func (l *failLimiter) fail(ip string, a attempt) *block {
 	if !l.enabled() {
 		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.count(l.scopes(ip), guesses)
+	return l.count(l.scopes(ip), a)
 }
 
 // count adds a failure to each scope, as described at fail. It must be called
 // with l.mu held.
-func (l *failLimiter) count(scopes []scope, guesses []guess) *block {
+func (l *failLimiter) count(scopes []scope, a attempt) *block {
 	var blocked *block
 	now := l.now()
 	for _, s := range scopes {
@@ -318,7 +346,10 @@ func (l *failLimiter) count(scopes []scope, guesses []guess) *block {
 		if e.blocked(now) {
 			continue
 		}
-		n := e.cost(guesses)
+		n := e.cost(a)
+		if n == 0 {
+			continue
+		}
 		if n >= l.room(e) {
 			blocked = &block{s.key, e.block(now)}
 			continue
@@ -327,8 +358,11 @@ func (l *failLimiter) count(scopes []scope, guesses []guess) *block {
 		if e.counted == nil {
 			e.counted = map[guess]bool{}
 		}
-		for _, g := range guesses {
+		for _, g := range a.tokens {
 			e.counted[g] = true
+		}
+		if a.id != (guess{}) {
+			e.counted[a.id] = true
 		}
 	}
 	return blocked

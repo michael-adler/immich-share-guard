@@ -83,9 +83,38 @@ func (c *shareChecker) check(param, value, cookie, clientIP string, reserve func
 	return c.lookup(param, value, cookie, clientIP, reserve)
 }
 
+// checkID identifies a combination of key (or slug) and cookie.
+func checkID(param, value, cookie string) [32]byte {
+	return sha256.Sum256([]byte(param + "\x00" + value + "\x00" + cookie))
+}
+
+// shareParam returns the name and value of the parameter that identifies the
+// share. checkAPI has ensured that there is only one.
+func shareParam(q url.Values) (param, value string) {
+	if v := q.Get("key"); v != "" {
+		return "key", v
+	}
+	return "slug", q.Get("slug")
+}
+
+// shareAttempt returns what a request with this key (or slug) and sanitized
+// Cookie header tests.
+func shareAttempt(param, value, cookie string) attempt {
+	return attempt{id: checkID(param, value, cookie), tokens: cookieGuesses(cookie)}
+}
+
+// pageAttempt is the same for a share entry page (see isShareEntry), on which
+// Immich ignores the cookie.
+func pageAttempt(path string) attempt {
+	if key, ok := strings.CutPrefix(path, "/share/"); ok {
+		return shareAttempt("key", canonShareKey(key), "")
+	}
+	return shareAttempt("slug", strings.TrimPrefix(path, "/s/"), "")
+}
+
 // lookup checks one key and cookie combination, through the cache.
 func (c *shareChecker) lookup(param, value, cookie, clientIP string, reserve func(cookie string) bool) error {
-	id := sha256.Sum256([]byte(param + "\x00" + value + "\x00" + cookie))
+	id := checkID(param, value, cookie)
 
 	c.mu.Lock()
 	if r, ok := c.cache[id]; ok && c.now().Before(r.expires) {

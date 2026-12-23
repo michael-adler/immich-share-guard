@@ -29,7 +29,7 @@ The proxy narrows what reaches Immich:
   Everything else under `/api` returns 404, including `auth/*`, `oauth/*`,
   `users/*`, `admin/*`, `search/*`, the spec, and the websocket.
 - **Share auth required.** Every non-public API route needs a `key` query
-  parameter (or `slug`, with `SHARE_GUARD_ALLOW_SLUGS`).
+  parameter (or `slug`, with `SHARE_GUARD_ALLOW_SLUGS`), but not both.
 - **Share passwords enforced on every route.** Immich (3.3.5) checks a
   share's password only in `GET shared-links/me`. Every other shared-link
   route accepts the bare key, so with the link and an album or asset ID,
@@ -44,7 +44,8 @@ The proxy narrows what reaches Immich:
 - **Credentials stripped.** `Authorization`, `x-api-key`,
   `x-immich-user-token`, `x-immich-session-token`, the share-key headers, the
   `apiKey` and `sessionKey` query parameters, and every cookie except
-  `immich_shared_link_token` are always removed, even in log-only mode. This
+  `immich_shared_link_token` are always removed, even in log-only mode, and so are
+  HTTP trailers. This
   matters because Immich falls back to session or API-key auth when no share
   key is present.
 - **Canonical requests.** Query strings are re-encoded after validation.
@@ -53,7 +54,9 @@ The proxy narrows what reaches Immich:
   Immich only parses input the proxy produced. A body is read only after the
   share check has passed, except for the small login body, and a client that
   sends nothing for a minute in the middle of one is disconnected. So is one
-  that stops receiving a response for 5 minutes.
+  that stops receiving a response for 5 minutes. A login body must arrive within
+  10 seconds. Repeated asset IDs in a download are removed, because Immich would
+  add the file to the archive again for each one.
 - **Uploads checked.** With `SHARE_GUARD_ALLOW_UPLOAD`, only the form fields
   the share page sends are accepted. A sidecar file, visibility, custom
   metadata, or the `x-immich-checksum` header is refused. Files over
@@ -102,10 +105,17 @@ The proxy narrows what reaches Immich:
   are logged at WARN as `client blocked`.
 
   Requests that a browser marks as coming from another site's page
-  (`Sec-Fetch-Site: cross-site`) are refused on API routes and share pages,
-  unless the visitor opened a link. Otherwise any web page could get its
+  (`Sec-Fetch-Site: cross-site`) are refused on API routes, and on share pages
+  unless they open the page, as a link does. Otherwise any web page could get its
   visitors blocked by loading bad share URLs as hidden images. As a result,
-  other sites can't embed shared photos or share pages.
+  other sites can't embed shared photos or share pages, or link directly to a
+  photo's file. Links to share pages may use only half of the limit, because
+  another site can open many bad ones in a popup. After that, a visitor who
+  follows a link to a share from another site gets a page with a "Continue"
+  link first.
+
+  A key or slug that is denied again with the same cookie doesn't count again,
+  so a gallery left open when its share expires doesn't block its visitor.
 
   The share cookie can hold many tokens, one for each password share a visitor
   has unlocked, and Immich accepts any match. Each token in a denied cookie

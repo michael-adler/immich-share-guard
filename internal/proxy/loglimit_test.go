@@ -2,7 +2,9 @@ package proxy
 
 import (
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -82,5 +84,41 @@ func TestLogMessagesShort(t *testing.T) {
 		if n := len(log.String()); n == 0 || n > 4000 {
 			t.Errorf("%s: logged %d bytes", name, n)
 		}
+	}
+}
+
+// Responses that break off, which ReverseProxy would log without a limit.
+func TestCutOffResponseLogsLimited(t *testing.T) {
+	up := newUpstream(t)
+	up.respond = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript")
+		w.Header().Set("Content-Length", "20000")
+		_, _ = w.Write(make([]byte, 10000)) // enough that some is passed on
+	}
+	p, buf := newLoggedProxy(t, up, nil)
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+	const n = 2 * maxClientLogs
+	for range n {
+		resp, err := srv.Client().Get(srv.URL + "/_app/x.js")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadAll(resp.Body); err == nil {
+			t.Fatal("the client got a complete response")
+		}
+		resp.Body.Close()
+	}
+	shown, all := 0, 0
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(line, "response cut off") {
+			all++
+		}
+		if line != "" && !strings.Contains(line, "level=DEBUG") {
+			shown++
+		}
+	}
+	if shown != maxClientLogs || all != n {
+		t.Errorf("%d messages shown of %d, want %d of %d", shown, all, maxClientLogs, n)
 	}
 }
