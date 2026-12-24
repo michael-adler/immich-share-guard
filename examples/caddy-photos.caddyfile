@@ -25,6 +25,40 @@
 
 # Global options.
 {
+	# Caddy's own log. Caddy writes it even if no site has an access log, and
+	# includes the request's URL and Referer header when a request fails or a
+	# download is interrupted. For this site, those contain share keys and custom
+	# URLs, and anyone who can read them can open the shares.
+	#
+	# This block applies to all sites, because Caddy doesn't log interrupted
+	# downloads separately for each site. So it replaces only the key or custom
+	# URL, and leaves the rest of the URL for finding problems. URLs of other sites
+	# change only if they contain one of the patterns below.
+	#
+	# If you already have a global log block, add the filter to it.
+	log {
+		format filter {
+			# The format of the filtered log. "console" is easier to read.
+			wrap json
+			fields {
+				# The requested URL. Immich's share pages and API requests become:
+				#   /share/<key>        /share/REDACTED
+				#   /s/<custom URL>     /s/REDACTED
+				#   ?key=<key>          ?key=REDACTED   (also &key=)
+				#   ?slug=<custom URL>  ?slug=REDACTED  (also &slug=)
+				# Each match ends before the next "/", "?" or "&". ${1} is the part
+				# before the key or custom URL, which is kept.
+				request>uri regexp "(/share/|/s/|[?&](?:key|slug)=)[^/?&]+" "${1}REDACTED"
+
+				# The page that sent the request, normally a share page:
+				#   https://photos.example.com/share/<key>     .../share/REDACTED
+				#   https://photos.example.com/s/<custom URL>  .../s/REDACTED
+				# The pattern is the same as above.
+				request>headers>Referer regexp "(/share/|/s/|[?&](?:key|slug)=)[^/?&]+" "${1}REDACTED"
+			}
+		}
+	}
+
 	servers {
 		timeouts {
 			# Large zip downloads can pause while Immich reads files. This is
@@ -44,10 +78,11 @@ photos.example.com {
 	# Enable it once HTTPS works.
 	#header Strict-Transport-Security "max-age=31536000"
 
-	# Caddy has no access log by default. To add one, uncomment this. It leaves
-	# out URLs and Referer headers, because they contain share keys and custom
-	# URLs, and anyone who can read those can open the shares.
-	# immich-share-guard -v logs requests with the keys shortened.
+	# Caddy has no access log by default. To add one for this site, uncomment
+	# this. The global log block above doesn't apply to it, so it has its own
+	# filter. It leaves out URLs and Referer headers completely, because nearly
+	# all of them contain share keys or custom URLs. immich-share-guard -v logs
+	# requests with the keys shortened.
 	#log {
 	#	format filter {
 	#		wrap json

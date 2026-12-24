@@ -126,7 +126,10 @@ The proxy narrows what reaches Immich:
   slugs`. A cookie (`share_guard_slug_...`) lets visitors who have opened a
   custom URL skip the line for a day. Links with a key aren't affected. Without
   a password, a share with a custom URL is only as private as the slug is hard
-  to guess, so prefer one like `wedding-k7f3q` to `wedding`.
+  to guess, so prefer one like `wedding-k7f3q` to `wedding`. Changing a
+  custom URL doesn't shut out people who have already opened it, because Immich
+  also gives them the share's key, which keeps working. To shut them out, delete
+  the link and create a new one.
 
   There is no limit on requests that can't guess anything, such as those with
   unknown keys. If you need protection from floods, set it up in the front end.
@@ -294,9 +297,10 @@ needs to:
   `mod_proxy` doesn't send it on its own. Caddy does.
 - compress responses. The proxy sends JSON API responses uncompressed
   because it rewrites them.
-- keep share links out of its access log, or protect the log. URLs and
+- keep share links out of its access and error logs, or protect the logs. URLs and
   `Referer` headers contain share keys and slugs, and anyone who has those can
-  open the shares. The examples show how.
+  open the shares. The examples show how. Some of Apache's error messages include
+  the path anyway, so protect its error log.
 - allow long pauses in large zip downloads (`ProxyTimeout` in Apache,
   `write_idle` in Caddy).
 - handle many open requests at once. Those that wait for a turn to log in or to
